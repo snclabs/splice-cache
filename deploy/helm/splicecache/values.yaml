@@ -1,0 +1,529 @@
+# Default values for the splicecache chart.
+#
+# The defaults start one demo-mode pod: in-process storage, no authentication,
+# nothing persisted. That is for trying SpliceCache out only. For real use set
+# config.mode to "standard" or "full" and provide the Secret and the store
+# server connection described below. See README.md and the files in examples/.
+
+# -- Replaces the chart name in resource names and in app.kubernetes.io/name.
+nameOverride: ""
+# -- Replaces the whole computed resource name prefix.
+fullnameOverride: ""
+# -- Labels added to every resource of the chart.
+commonLabels: {}
+
+image:
+  # -- Image repository.
+  repository: ghcr.io/snclabs/splice-cache
+  # -- Image tag. Empty means the chart's appVersion.
+  tag: ""
+  # -- Image digest ("sha256:..."). When set it is used instead of the tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+# -- Names of image pull Secrets, as a list of {name: ...}.
+imagePullSecrets: []
+
+# -- Number of server pods. More than one requires remote storage; ignored
+# when autoscaling.enabled is true.
+replicaCount: 1
+
+# -- Deployment update strategy.
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxSurge: 1
+    maxUnavailable: 0
+
+# -- Number of old ReplicaSets kept for rollback.
+revisionHistoryLimit: 5
+
+# ---------------------------------------------------------------------------
+# Server configuration
+# ---------------------------------------------------------------------------
+# Everything under "config" is rendered into /etc/splicecache/splicecache.yaml.
+# The keys are the server's own configuration keys, so any key the server
+# accepts can be set here. The server rejects unknown keys and wrong types;
+# values.schema.json reports most such mistakes at install time.
+#
+# Keys that are left out keep the server's built-in default for the mode.
+#
+# The chart sets these keys itself and overrides whatever is written here:
+#   server.runtime_dir          always (a writable emptyDir)
+#   auth.credentials_file       when the secrets section is configured
+#   auth.scope_secret_file      when the secrets section is configured
+#   storage.backend             "remote" when store or externalStore is configured
+#   storage.url_file            when store or externalStore is configured
+#   inference.api_key_file      when secrets.keys.inferenceApiKey is set
+#   semantic.api_key_file       when secrets.keys.semanticApiKey is set
+config:
+  # Configuration schema version accepted by the server.
+  version: 1
+  # demo:     in-process storage, no authentication, nothing persisted.
+  # standard: remote storage, authentication required, external embedding
+  #           service, optional model engine.
+  # full:     standard plus a model engine with verified prefix reuse. The pod
+  #           does not become ready until prefix reuse was verified.
+  mode: demo
+
+  server:
+    # Listen address inside the pod. The diagnostics listener uses the same
+    # address unless admin_bind is set.
+    bind: "0.0.0.0"
+    # API port (HTTP). Also the container port and the Service target port.
+    port: 7410
+    # Diagnostics port: /livez, /readyz, /metrics and /admin/v1/*.
+    admin_port: 7412
+    # Seconds in-flight requests get to finish after SIGTERM.
+    graceful_shutdown_s: 30
+    # Other keys: admin_bind, max_request_bytes, request_timeout_ms,
+    # startup_wait_s, tls_cert_file, tls_key_file, admin_tls (serve the
+    # diagnostics listener over TLS with the same certificate; the probes
+    # then use HTTPS).
+
+  resp:
+    # Optional RESP2 listener. When enabled the port is added to the pod and
+    # to the API Service.
+    enabled: false
+    port: 7411
+    # Other keys: bind, event_loop ("auto" or "off"; keep the quotes, a bare
+    # off is read as a boolean), io_threads.
+
+  # Keys: required, policy_epoch. The *_file keys are set by the chart.
+  auth: {}
+
+  # Keys: backend (memory|remote), url, prefix, timeout_ms, pool_size,
+  # default_ttl_s, max_entry_bytes, max_namespace_bytes, lease_ttl_ms,
+  # read_consistency (strict|bounded), bounded_staleness_ms, local_tier_bytes,
+  # response_cache.
+  storage: {}
+
+  # Keys: max_depth, max_nodes, max_parallel, max_replans.
+  planner: {}
+
+  # Keys: enabled, embedder (builtin|http), embeddings_url, embedding_model,
+  # top_k, min_similarity, policy_file, require_condition_check, timeout_ms.
+  semantic: {}
+
+  # Keys: engine (none|vllm|openai), base_url, model, metrics_url,
+  # prefix_cache (off|optional|required), isolate_by_scope, timeout_ms,
+  # max_tokens, prompt_revision.
+  inference: {}
+
+  # Keys: file (path of a catalog file mounted with extraVolumes).
+  catalog: {}
+
+  # Keys: max_concurrent, queue_limit, tenant_concurrent, tenant_rate_per_s,
+  # tenant_burst, max_query_bytes, conversation_ttl_s, preview_ttl_s,
+  # leaf_retries, wait_for_leader_ms, plan_memo_entries,
+  # trace_buffer_size, slowlog_buffer_size.
+  limits: {}
+
+  resources:
+    # "auto" uses 90% of the container memory limit (resources.limits.memory
+    # below) as the process memory limit. A size such as 2GiB sets it
+    # explicitly; "0" removes the cap.
+    max_memory: auto
+    # Budget of the in-process store. "auto" is half of max_memory.
+    cache_memory: auto
+    # 0 leaves the number of scheduler threads to the Go runtime, which
+    # follows the container CPU limit. A positive number is used as is.
+    cpu_threads: 0
+    # Other keys: max_connections, max_entries_per_namespace, max_namespaces,
+    # read_timeout_ms, write_timeout_ms, idle_timeout_s, max_header_bytes.
+
+  observability:
+    # text or json. The chart defaults to json; the server's own default is
+    # text.
+    log_format: json
+    # Other keys: metrics, log_raw_queries, trace_ttl_s, slowlog_ms,
+    # verify_sample_rate, audit_file.
+
+# ---------------------------------------------------------------------------
+# Secrets
+# ---------------------------------------------------------------------------
+# The server reads its secrets from files. The chart mounts them, read-only,
+# under /run/secrets/splicecache/ and points the configuration at them.
+# Required outside demo mode: the credentials file and the scope secret.
+#
+# The chart never generates tokens. Create the credentials file with
+# "splicecache-server token ..." and store it in a Secret (see README.md).
+secrets:
+  # -- Name of an existing Secret holding the keys named under "keys".
+  # Recommended.
+  existingSecret: ""
+  # -- Create the Secret from the values below instead. The content then
+  # lives in the Helm release data; prefer existingSecret outside evaluation.
+  create: false
+  # -- Content of the credentials file: one line per credential,
+  # "id role tenant group namespaces sha256:<hex>". Only with create=true.
+  credentials: ""
+  # -- Scope secret, at least 32 characters. Every replica and every release
+  # that shares the same store data must use the same value. Only with
+  # create=true.
+  scopeSecret: ""
+  # -- API key of the model engine. Only with create=true; optional.
+  inferenceApiKey: ""
+  # -- API key of the embedding service. Only with create=true; optional.
+  semanticApiKey: ""
+  # -- A plain admin token for the in-pod CLI. Only with create=true;
+  # optional.
+  adminToken: ""
+  keys:
+    # -- Key holding the credentials file.
+    credentials: credentials
+    # -- Key holding the scope secret.
+    scopeSecret: scope-secret
+    # -- Key holding the model engine API key. Empty: not mounted. With
+    # create=true and inferenceApiKey set it defaults to "inference-api-key".
+    inferenceApiKey: ""
+    # -- Key holding the embedding service API key. Empty: not mounted. With
+    # create=true and semanticApiKey set it defaults to "semantic-api-key".
+    semanticApiKey: ""
+    # -- Key holding a plain admin token. When set, the token is mounted and
+    # SPLICECACHE_TOKEN_FILE points at it so that "kubectl exec ...
+    # splicecache-cli" works. With create=true and adminToken set it defaults
+    # to "admin-token".
+    adminToken: ""
+
+# ---------------------------------------------------------------------------
+# Store server
+# ---------------------------------------------------------------------------
+# Standard and full mode keep results on a store server: an external
+# key-value server that speaks RESP2 and supports server-side scripts, sorted
+# sets and an append-only file. Configure exactly one of externalStore
+# (recommended) and store (a single bundled instance).
+
+externalStore:
+  # -- Name of an existing Secret holding the connection URL,
+  # "resp://[:password@]host:port/db" (or "resps://" for TLS).
+  existingSecret: ""
+  # -- Key of the URL in that Secret.
+  urlKey: store_url
+
+store:
+  # -- Deploy one store server (StatefulSet, headless Service, volume claim)
+  # next to SpliceCache. Intended for evaluation: it is a single instance
+  # without replication or failover.
+  enabled: false
+  image:
+    # -- Image of the store server. REQUIRED when enabled; the chart has no
+    # default. Use the image of a RESP2 key-value server that you have
+    # verified with SpliceCache. Its entrypoint must accept the path of a
+    # configuration file as its only argument.
+    repository: ""
+    # -- Image tag. REQUIRED when enabled.
+    tag: ""
+    pullPolicy: IfNotPresent
+  auth:
+    # -- Existing Secret holding the connection URL and the authentication
+    # file of the store server (see README.md).
+    existingSecret: ""
+    # -- Key of the connection URL. SpliceCache reads it.
+    urlKey: store_url
+    # -- Key of the authentication file, one line "requirepass <password>".
+    # The store server includes it from its configuration.
+    authConfKey: store_auth.conf
+    # -- Key under which a chart-created Secret also keeps the bare password.
+    passwordKey: store_password
+    # -- Password, used when existingSecret is empty. The chart then creates
+    # the Secret with all three keys. At least 16 characters from
+    # A-Z a-z 0-9 . _ ~ - so that it needs no escaping in the URL.
+    password: ""
+  # -- Logical database used by SpliceCache (chart-created URL only).
+  database: 0
+  # -- Value of the "maxmemory" directive. Keep it below the container
+  # memory limit. Empty: no directive is written.
+  maxmemory: 384mb
+  # -- Extra lines appended to store.conf.
+  extraConfig: ""
+  persistence:
+    # -- Keep the append-only file on a PersistentVolumeClaim. When false an
+    # emptyDir is used and the data is lost with the pod.
+    enabled: true
+    # -- Storage class. Empty: the cluster default.
+    storageClass: ""
+    accessModes:
+      - ReadWriteOnce
+    size: 8Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 512Mi
+    limits:
+      memory: 512Mi
+  # -- Pod security context. Adjust the ids if your image needs others.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  # -- Seconds the store server gets to write its data and stop.
+  terminationGracePeriodSeconds: 60
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  priorityClassName: ""
+
+# ---------------------------------------------------------------------------
+# Pod settings
+# ---------------------------------------------------------------------------
+
+serviceAccount:
+  # -- Create a ServiceAccount for the server pods.
+  create: true
+  # -- Name of the ServiceAccount. Empty: the release's computed name when
+  # create is true, otherwise "default".
+  name: ""
+  annotations: {}
+  # -- Mount the ServiceAccount token. The server does not call the
+  # Kubernetes API, so this is off.
+  automount: false
+
+podAnnotations: {}
+podLabels: {}
+
+# -- Pod security context. fsGroup makes the mounted secret files readable by
+# the server's group and by nobody else.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+# -- Container security context.
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+# -- Requests and limits of the server container. The server derives its own
+# memory and thread caps from the limits (see README.md).
+resources:
+  requests:
+    cpu: 250m
+    memory: 1Gi
+  limits:
+    cpu: "2"
+    memory: 1Gi
+
+# -- Seconds between SIGTERM and SIGKILL. Empty: config.server.
+# graceful_shutdown_s plus 15.
+terminationGracePeriodSeconds: null
+
+probes:
+  # Startup and liveness call /livez, which reflects the server process only.
+  # failureThreshold x periodSeconds is the time the process gets to open its
+  # diagnostics listener before it is restarted.
+  startup:
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 60
+  liveness:
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+  # Readiness calls /readyz, which stays false until the dependencies the
+  # mode requires are verified.
+  readiness:
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+    successThreshold: 1
+
+# -- Container lifecycle hooks, passed through unchanged.
+lifecycle: {}
+
+# -- Extra command-line arguments for splicecache-server.
+extraArgs: []
+# -- Extra environment variables (list of EnvVar). Variables named
+# SPLICECACHE_<SECTION>__<KEY> override configuration keys.
+extraEnv: []
+# -- Extra envFrom sources.
+extraEnvFrom: []
+# -- Extra volumes, for example a catalog file or TLS certificates.
+extraVolumes: []
+# -- Extra volume mounts of the server container.
+extraVolumeMounts: []
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+# -- Topology spread constraints. A constraint without labelSelector gets the
+# selector of the server pods.
+topologySpreadConstraints: []
+
+# ---------------------------------------------------------------------------
+# Network
+# ---------------------------------------------------------------------------
+
+service:
+  # -- Type of the API Service.
+  type: ClusterIP
+  # -- Port of the API (HTTP).
+  port: 7410
+  # -- Port of the RESP2 listener; only present when config.resp.enabled.
+  respPort: 7411
+  annotations: {}
+  labels: {}
+
+# The diagnostics listener gets a Service of its own, always ClusterIP, so
+# that exposing the API never exposes /metrics or /admin/v1.
+diagnosticsService:
+  port: 7412
+  annotations: {}
+  labels: {}
+
+ingress:
+  # -- Create an Ingress for the API. The diagnostics port is never routed.
+  enabled: false
+  className: ""
+  annotations: {}
+  # -- Hosts, each {host: name, paths: [{path: /, pathType: Prefix}]}.
+  hosts: []
+  # -- TLS entries, each {secretName: name, hosts: [name, ...]}.
+  tls: []
+
+networkPolicy:
+  # -- Create NetworkPolicies for the server (and for the bundled store).
+  # They only take effect when the cluster's network plugin enforces them.
+  enabled: false
+  ingress:
+    # -- Peers that may reach the API port (and the RESP port when enabled).
+    # The default allows every pod of the release namespace. An empty list
+    # allows nobody.
+    apiFrom:
+      - podSelector: {}
+    # -- Peers that may reach the diagnostics port, typically the Prometheus
+    # pods. An empty list allows nobody except the chart's test pod.
+    diagnosticsFrom: []
+  egress:
+    # -- Restrict outgoing traffic. When false only ingress is restricted.
+    enabled: true
+    dns:
+      # -- Peers DNS queries may go to.
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - 53
+    # Destinations of an external store server. A rule is rendered when "to" or
+    # "ports" is not empty; an empty "to" then means any destination.
+    externalStore:
+      to: []
+      ports: []
+    # Destinations of the model engine (config.inference.base_url).
+    inference:
+      to: []
+      ports: []
+    # Destinations of the embedding service (config.semantic.embeddings_url).
+    embeddings:
+      to: []
+      ports: []
+    # -- Extra egress rules, in NetworkPolicy syntax.
+    extraRules: []
+
+# ---------------------------------------------------------------------------
+# Scaling and availability
+# ---------------------------------------------------------------------------
+
+autoscaling:
+  # -- Create a HorizontalPodAutoscaler. Requires remote storage.
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 6
+  # -- Average CPU utilisation target in percent of the request. Null: no
+  # CPU metric.
+  targetCPUUtilizationPercentage: 70
+  # -- Average memory utilisation target in percent of the request. Null: no
+  # memory metric.
+  targetMemoryUtilizationPercentage: null
+  # -- Extra metrics, in autoscaling/v2 MetricSpec syntax.
+  metrics: []
+  # -- Scaling behaviour, in autoscaling/v2 syntax.
+  behavior: {}
+
+podDisruptionBudget:
+  # -- Create a PodDisruptionBudget.
+  enabled: false
+  # -- Set exactly one of minAvailable and maxUnavailable.
+  minAvailable: null
+  maxUnavailable: 1
+
+# ---------------------------------------------------------------------------
+# Monitoring
+# ---------------------------------------------------------------------------
+# ServiceMonitor and PrometheusRule belong to the monitoring.coreos.com/v1
+# API. They are rendered when enabled and the cluster reports that API; set
+# "force" to render them regardless, for example with "helm template".
+
+serviceMonitor:
+  enabled: false
+  force: false
+  # -- Namespace of the ServiceMonitor. Empty: the release namespace.
+  namespace: ""
+  # -- Extra labels, for example the label your Prometheus selects on.
+  labels: {}
+  interval: 30s
+  scrapeTimeout: 10s
+  # -- TLS settings of the scrape, in ServiceMonitor syntax. Needed when
+  # config.server.admin_tls is on; the scrape then uses https.
+  tlsConfig: {}
+  relabelings: []
+  metricRelabelings: []
+
+prometheusRule:
+  enabled: false
+  force: false
+  # -- Namespace of the PrometheusRule. Empty: the release namespace.
+  namespace: ""
+  # -- Extra labels, for example the label your Prometheus selects on.
+  labels: {}
+  # -- Label matchers placed in every alert expression. Empty: the namespace
+  # and job that the chart's ServiceMonitor produces.
+  selector: ""
+  # Thresholds are starting points. Tune them to your traffic.
+  thresholds:
+    # -- Share of requests with status "error" (0-1).
+    errorRatio: 0.05
+    # -- 95th percentile request latency in seconds.
+    latencyP95Seconds: 2
+    # -- Publish refusals per second.
+    publishRefusedPerSecond: 0.1
+    # -- Reuse rejections: factor over the average of the previous 6 hours.
+    reuseRejectionFactor: 3
+    # -- Reuse rejections: minimum rate per second before the alert applies.
+    reuseRejectionMinPerSecond: 0.2
+  # -- Extra labels on every alert.
+  alertLabels: {}
+  # -- Extra rule groups, in Prometheus rule group syntax.
+  extraGroups: []
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+tests:
+  # -- Render the "helm test" pod, which runs "splicecache-cli health"
+  # against the diagnostics Service.
+  enabled: true

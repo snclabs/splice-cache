@@ -1,0 +1,83 @@
+name: Bug report
+description: Something does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not paste tokens, passwords, secret files or private data. Question text is not
+        logged by default; remove it from anything you paste if it is sensitive.
+        Report security vulnerabilities privately, not here.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The exact commands or requests, starting from a fresh server if possible.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: version
+    attributes:
+      label: Version
+      description: Output of `splicecache-server version` and `splicecache-cli version`.
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options:
+        - demo
+        - standard
+        - full
+    validations:
+      required: true
+  - type: input
+    id: store
+    attributes:
+      label: Store server
+      description: "For `storage.backend: remote`, the store server you run and its version. Leave empty for memory storage."
+  - type: dropdown
+    id: platform
+    attributes:
+      label: How it runs
+      multiple: true
+      options:
+        - Linux binary
+        - Linux, systemd unit
+        - macOS binary
+        - macOS, launchd agent
+        - Windows binary
+        - Windows, PowerShell scripts
+        - Container (docker run)
+        - Docker Compose
+        - Kubernetes
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Diagnostics
+      description: Output of `splicecache-cli doctor --strict` and `splicecache-cli info --json`, if the server starts.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Server log
+      description: The relevant lines, including the startup lines. For a request, include its request id.
+      render: text
+  - type: textarea
+    id: config
+    attributes:
+      label: Configuration
+      description: The configuration file without secrets, and any SPLICECACHE_* variables that are set.
+      render: yaml

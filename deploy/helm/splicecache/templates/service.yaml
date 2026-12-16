@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "splicecache.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "splicecache.labels" . | nindent 4 }}
+    {{- with .Values.service.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "splicecache.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+    {{- if (.Values.config.resp | default dict).enabled }}
+    - name: resp
+      port: {{ .Values.service.respPort }}
+      targetPort: resp
+      protocol: TCP
+    {{- end }}

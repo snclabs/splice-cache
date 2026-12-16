@@ -1,0 +1,100 @@
+# Network policies for the server and for the bundled store. They take effect
+# only when the cluster's network plugin enforces NetworkPolicy.
+#
+# The selectors marked "placeholder" describe a typical layout. Replace them
+# with the labels of your own namespaces and pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: splicecache
+  labels:
+    app.kubernetes.io/name: splicecache
+    app.kubernetes.io/instance: splicecache
+    app.kubernetes.io/component: server
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: splicecache
+      app.kubernetes.io/instance: splicecache
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # API: pods of this namespace. Add the namespace of your ingress
+    # controller or of your client applications as needed.
+    - from:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 7410
+    # Diagnostics (/metrics, /admin/v1): the monitoring namespace only.
+    # Placeholder.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 7412
+  egress:
+    # DNS. Adjust if the cluster resolves names differently, for example
+    # through a node-local cache.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # The bundled store server. For an external one replace the peer, for
+    # example with an ipBlock.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: splicecache-store
+              app.kubernetes.io/instance: splicecache
+      ports:
+        - protocol: TCP
+          port: 6379
+    # The embedding service (semantic.embeddings_url). Placeholder.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ml
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# The store server accepts connections from the SpliceCache pods only and
+# opens none.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: splicecache-store
+  labels:
+    app.kubernetes.io/name: splicecache-store
+    app.kubernetes.io/instance: splicecache
+    app.kubernetes.io/component: store
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: splicecache-store
+      app.kubernetes.io/instance: splicecache
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: splicecache
+              app.kubernetes.io/instance: splicecache
+      ports:
+        - protocol: TCP
+          port: 6379
+  egress: []

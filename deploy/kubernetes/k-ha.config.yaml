@@ -1,0 +1,49 @@
+# SpliceCache server configuration, standard mode.
+#
+# Standard mode keeps results on a store server and requires authentication.
+# Secrets are read from the files named below; their content is never in this
+# file.
+#
+# Keys that are left out keep the server's built-in default. Unknown keys are
+# rejected at start.
+version: 1
+mode: standard
+
+server:
+  bind: 0.0.0.0
+  port: 7410
+  admin_port: 7412
+  graceful_shutdown_s: 30
+  runtime_dir: /run/splicecache
+
+auth:
+  # From the Secret "splicecache-secrets"; see secrets/README.md.
+  credentials_file: /run/secrets/splicecache/credentials
+  scope_secret_file: /run/secrets/splicecache/scope-secret
+
+storage:
+  backend: remote
+  # From the Secret "splicecache-store"; see secrets/README.md.
+  url_file: /run/secrets/splicecache/storage-url
+
+semantic:
+  embedder: http
+  # Placeholder. Replace with the URL and model of your embedding service.
+  # Without one, set "embedder: builtin" (lexical matching only) or
+  # "enabled: false".
+  embeddings_url: http://embeddings.example.internal:8080/v1/embeddings
+  embedding_model: example-embedding-model
+
+# A model engine is optional in standard mode. To use one:
+# inference:
+#   engine: vllm
+#   base_url: http://model-engine.example.internal:8000/v1
+#   model: example-model
+
+resources:
+  max_memory: auto
+  cache_memory: auto
+  cpu_threads: 0
+
+observability:
+  log_format: json

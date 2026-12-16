@@ -1,0 +1,133 @@
+# Prometheus alerting rules for SpliceCache.
+#
+# Load this file with "rule_files" in prometheus.yml. The same alerts are
+# available as a PrometheusRule through the Helm chart (prometheusRule.enabled).
+#
+# Every threshold and duration below is a STARTING POINT, not a measured
+# recommendation. Watch the dashboard for a while under your own traffic and
+# adjust them.
+#
+# The expressions select the scrape job "splicecache" (see
+# prometheus-scrape.yaml). If your job has another name, replace
+# job="splicecache" throughout.
+groups:
+  - name: splicecache.requests
+    rules:
+      # The diagnostics listener cannot be scraped.
+      - alert: SpliceCacheTargetDown
+        expr: up{job="splicecache"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: A SpliceCache instance cannot be scraped.
+          description: 'Prometheus has not been able to scrape {{ $labels.instance }} for 5 minutes.'
+
+      # Error ratio. Starting point: more than 5% of requests for 10 minutes.
+      - alert: SpliceCacheHighErrorRatio
+        expr: |-
+          sum(rate(splicecache_requests_total{job="splicecache",status="error"}[5m]))
+            /
+          sum(rate(splicecache_requests_total{job="splicecache"}[5m]))
+            > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: SpliceCache answers a high share of requests with an error.
+          description: '{{ $value | humanizePercentage }} of requests ended with status "error" over the last 5 minutes.'
+
+      # Latency. Starting point: 95th percentile above 2 seconds for 10
+      # minutes. The right value depends on whether requests call a model
+      # engine; set it from your own latency history.
+      - alert: SpliceCacheHighLatencyP95
+        expr: |-
+          histogram_quantile(0.95,
+            sum by (le) (rate(splicecache_request_duration_seconds_bucket{job="splicecache"}[5m]))
+          ) > 2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: SpliceCache request latency is high.
+          description: 'The 95th percentile request latency is {{ $value | humanizeDuration }}.'
+
+  - name: splicecache.storage
+    rules:
+      # Any store operation failing for 10 minutes.
+      - alert: SpliceCacheStoreErrors
+        expr: sum by (op) (rate(splicecache_store_errors_total{job="splicecache"}[5m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: SpliceCache store operations are failing.
+          description: 'Store operation "{{ $labels.op }}" has been failing for 10 minutes ({{ $value | humanize }} errors per second). Check the connection to the store server and its memory.'
+
+      # Store write failures: computed results cannot be written.
+      - alert: SpliceCacheStoreWritesFailing
+        expr: sum(rate(splicecache_store_errors_total{job="splicecache",op="publish"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: SpliceCache cannot write results to its store.
+          description: Writing computed results to the store has been failing for 5 minutes. Results computed in that time are not cached.
+
+      # Publish refusals: the store answered, but a condition no longer held
+      # (for example the source changed, or the namespace is full). A low
+      # background rate is normal while sources change. Starting point: more
+      # than 0.1 per second for 15 minutes.
+      - alert: SpliceCachePublishRefused
+        expr: sum by (reason) (rate(splicecache_publish_refused_total{job="splicecache"}[10m])) > 0.1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: SpliceCache refuses to publish many results.
+          description: 'Results are computed but not stored, reason "{{ $labels.reason }}" ({{ $value | humanize }} per second).'
+
+  - name: splicecache.dependencies
+    rules:
+      # A reused result differed from its recomputation, for either kind of
+      # reuse (the "kind" label is exact or semantic). Only evaluated when
+      # observability.verify_sample_rate is above 0. Any mismatch means a
+      # stored result was wrong; the server removes the entry and answers
+      # with the recomputed value.
+      - alert: SpliceCacheReuseVerificationMismatch
+        expr: sum(increase(splicecache_reuse_verified_total{job="splicecache",outcome="mismatch"}[15m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: SpliceCache found a stored result that differs from its recomputation.
+          description: '{{ $value | humanize }} sampled reuse verifications failed in the last 15 minutes. The server log names the operation and the entry.'
+
+      # A dependency is degraded: the store, writes to the store, the
+      # embedding service or the model engine.
+      # SpliceCache has no metric for index rebuild lag today; this alert and
+      # the next one are the available signals for a stale or unusable index.
+      - alert: SpliceCacheDependencyDegraded
+        expr: max by (instance) (splicecache_degraded{job="splicecache"}) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: A SpliceCache dependency is degraded.
+          description: '{{ $labels.instance }} reports {{ $value }} degraded dependencies. Run "splicecache-cli doctor" for details.'
+
+      # Reuse rejections well above their recent level. Starting point: three
+      # times the average of the previous 6 hours, and at least 0.2 per
+      # second, for 15 minutes.
+      - alert: SpliceCacheReuseRejectionSpike
+        expr: |-
+          sum(rate(splicecache_reuse_rejected_total{job="splicecache"}[10m]))
+            > 3 * sum(rate(splicecache_reuse_rejected_total{job="splicecache"}[6h] offset 10m))
+          and
+          sum(rate(splicecache_reuse_rejected_total{job="splicecache"}[10m])) > 0.2
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: SpliceCache rejects far more reuse candidates than usual.
+          description: 'Reuse rejections run at {{ $value | humanize }} per second, well above the average of the previous 6 hours. The "reason" label of splicecache_reuse_rejected_total shows why.'

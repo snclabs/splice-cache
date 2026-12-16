@@ -1,0 +1,205 @@
+name: release
+
+# Runs when a tag vX.Y.Z is pushed. It verifies that the tag matches the
+# VERSION file, runs the tests, builds and packages the six targets, and
+# creates a DRAFT GitHub release with the archives, SHA256SUMS, the SBOM and
+# a test summary. A person reviews the draft and publishes it.
+#
+# The container image is pushed to ghcr.io/snclabs/splice-cache:<version> only
+# when the repository variable PUBLISH_IMAGE is set to "true". Publishing is
+# the repository owner's decision; it is off by default.
+#
+# This workflow has not been run yet; validate it with a pre-release tag
+# (for example v0.1.0-rc.1) before the first real release.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GO_VERSION: "1.27"
+  GOPROXY: "off"
+  GOTOOLCHAIN: local
+
+jobs:
+  build:
+    name: verify, test, build, package
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: The tag must equal VERSION
+        id: version
+        run: |
+          version=$(tr -d ' \t\r\n' <VERSION)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME but VERSION says $version (expected tag v$version)"
+            exit 1
+          fi
+          sh scripts/set-version.sh --check
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+
+      - name: gofmt and go vet
+        run: |
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then
+            echo "gofmt would change:"
+            echo "$files"
+            exit 1
+          fi
+          go vet ./...
+
+      - name: go test
+        run: go test -count=1 ./... 2>&1 | tee test-output.txt
+
+      - name: go test -race
+        run: go test -count=1 -race ./... 2>&1 | tee race-output.txt
+
+      - name: Build the six targets
+        run: sh scripts/build.sh --all
+
+      - name: Smoke test (linux/amd64)
+        run: sh scripts/smoke.sh dist/linux-amd64 2>&1 | tee smoke-output.txt
+
+      - name: Package
+        run: |
+          sh scripts/package.sh
+          (cd dist/release && sha256sum -c SHA256SUMS)
+
+      - name: Test summary
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Every step above stops the job on failure, so reaching this point
+          # means each listed check passed in this run.
+          {
+            echo "SpliceCache $VERSION test summary"
+            echo
+            echo "commit:  $GITHUB_SHA"
+            echo "runner:  $(uname -sm), $(go version)"
+            echo "run:     $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            echo "gofmt, go vet ./...      passed"
+            echo "go test ./...            passed ($(grep -c '^ok' test-output.txt) packages with tests, $(grep -c 'no test files' test-output.txt) without)"
+            echo "go test -race ./...      passed ($(grep -c '^ok' race-output.txt) packages with tests)"
+            echo "scripts/smoke.sh         passed on linux/amd64 ($(grep -c '^ok' smoke-output.txt) checks)"
+            echo "cross-compilation        6 targets built with CGO_ENABLED=0"
+            echo
+            echo "Not covered by this run: tests against a store server, the container image,"
+            echo "Windows and macOS runners (see the ci workflow for the same commit),"
+            echo "and the manual gpu-acceptance job."
+            echo
+            echo "go test ./... output:"
+            cat test-output.txt
+          } >dist/release/TEST-SUMMARY.txt
+          {
+            echo '```'
+            sed -n '1,/^go test .\/... output:/p' dist/release/TEST-SUMMARY.txt
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/release/
+          if-no-files-found: error
+
+  draft-release:
+    name: draft GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - name: Release notes
+        run: |
+          {
+            if [ -f CHANGELOG.md ]; then
+              # The section of this version: from its heading to the next one.
+              awk -v v="$VERSION" '
+                index($0, "## [" v "]") == 1 { on = 1; next }
+                on && /^## \[/ { exit }
+                on { print }
+              ' CHANGELOG.md
+            else
+              echo "No CHANGELOG.md in this tag."
+            fi
+            echo
+            echo "## Verification"
+            echo
+            echo "Checksums are in \`SHA256SUMS\`; verify with \`sha256sum -c SHA256SUMS\`."
+            echo "The dependency list is in \`splicecache-$VERSION.spdx.json\` (SPDX 2.3)."
+            echo "Test results of the release build are in \`TEST-SUMMARY.txt\`."
+          } >notes.md
+          cat notes.md
+      - name: Create or update the draft release
+        run: |
+          prerelease=""
+          case $VERSION in
+          *-*) prerelease=--prerelease ;;
+          esac
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" != true ]; then
+              echo "::error::release $GITHUB_REF_NAME is already published; it is not changed by this workflow"
+              exit 1
+            fi
+            gh release upload "$GITHUB_REF_NAME" release/* --clobber
+            gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
+          else
+            # shellcheck disable=SC2086
+            gh release create "$GITHUB_REF_NAME" release/* \
+              --draft $prerelease --verify-tag \
+              --title "SpliceCache $VERSION" --notes-file notes.md
+          fi
+
+  image:
+    name: container image (only when PUBLISH_IMAGE is true)
+    needs: build
+    if: vars.PUBLISH_IMAGE == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/snclabs/splice-cache
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to the registry
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Build and push linux/amd64 and linux/arm64
+        run: |
+          # Multi-platform output needs the docker-container builder. The
+          # Dockerfile cross-compiles, so no emulation is involved.
+          docker buildx create --name release --driver docker-container --use
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --build-arg VERSION="$VERSION" \
+            --build-arg COMMIT="$(git rev-parse --short HEAD)" \
+            --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --tag "$IMAGE:$VERSION" \
+            --push .
+          docker buildx imagetools inspect "$IMAGE:$VERSION"

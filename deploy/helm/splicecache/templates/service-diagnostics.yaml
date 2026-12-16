@@ -1,0 +1,31 @@
+{{- /*
+The diagnostics listener serves /livez, /readyz, /metrics (no authentication)
+and /admin/v1/* (bearer token). It has a Service of its own, always ClusterIP,
+and the Ingress never routes to it.
+*/ -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "splicecache.diagnostics.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "splicecache.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: diagnostics
+    app.kubernetes.io/version: {{ include "splicecache.imageVersion" . | quote }}
+    {{- include "splicecache.sharedLabels" . | nindent 4 }}
+    {{- with .Values.diagnosticsService.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.diagnosticsService.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "splicecache.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: diagnostics
+      port: {{ .Values.diagnosticsService.port }}
+      targetPort: diagnostics
+      protocol: TCP

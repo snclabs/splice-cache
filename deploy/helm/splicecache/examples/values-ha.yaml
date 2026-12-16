@@ -1,0 +1,98 @@
+# Standard mode laid out for availability: three or more replicas spread over
+# nodes and zones, a disruption budget, autoscaling, network policies and
+# Prometheus Operator resources.
+#
+# Requirements:
+#   - an external store server that is itself highly available (the bundled
+#     one is a single instance),
+#   - a network plugin that enforces NetworkPolicy,
+#   - the metrics API (for the autoscaler),
+#   - the Prometheus Operator CRDs (for ServiceMonitor and PrometheusRule).
+#
+# Before installing, create the Secrets "splicecache-secrets" and
+# "splicecache-store" as described in the chart README. The host names, the
+# address range and the namespace labels below are placeholders.
+
+config:
+  mode: standard
+  semantic:
+    embedder: http
+    embeddings_url: http://embeddings.example.internal:8080/v1/embeddings
+    embedding_model: example-embedding-model
+
+secrets:
+  existingSecret: splicecache-secrets
+
+externalStore:
+  existingSecret: splicecache-store
+  urlKey: store_url
+
+# Ignored while autoscaling is enabled; the autoscaler keeps at least
+# autoscaling.minReplicas pods.
+replicaCount: 3
+
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: DoNotSchedule
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 2Gi
+  limits:
+    cpu: "2"
+    memory: 2Gi
+
+networkPolicy:
+  enabled: true
+  ingress:
+    # API clients: pods of the release namespace and the ingress controller.
+    apiFrom:
+      - podSelector: {}
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: ingress
+    # Metrics scrapers.
+    diagnosticsFrom:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: monitoring
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/name: prometheus
+  egress:
+    enabled: true
+    externalStore:
+      to:
+        - ipBlock:
+            cidr: 10.20.0.0/24
+      ports:
+        - 6379
+    embeddings:
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ml
+      ports:
+        - 8080
+
+serviceMonitor:
+  enabled: true
+  interval: 30s
+
+prometheusRule:
+  enabled: true

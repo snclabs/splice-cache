@@ -1,0 +1,77 @@
+# Example catalog for SpliceCache.
+#
+# A catalog is the data set a server answers from: the vocabulary questions are
+# read with (regions, services, documents and their aliases) and revision 1 of
+# every source row (one row per price, one row per document).
+#
+# Every name and figure below is made up for this example.
+#
+# Load it:
+#
+#   splicecache-server --mode demo --catalog examples/catalog/catalog.example.yaml
+#
+# or set "catalog.file" in the configuration file. The file is read once, at
+# start. Later changes to a row are made per namespace through the API
+# ("splicecache-cli source set"), which gives the row a new revision and
+# removes only the stored results that read it.
+#
+# The file format is a small subset of YAML: block maps and lists, flow lists
+# ([a, b]) and flow maps ({a: 1}), quoted and plain scalars, literal blocks (|)
+# and comments. Anchors, tags and multiple documents are rejected.
+
+version: 1            # version of this data set; reported by "splicecache-cli info --json"
+lexicon_version: 1    # raise it when names or aliases change
+currency: KRW         # default currency of price rows that name none
+
+# A region is where a price applies. "id" must not contain spaces or slashes.
+# Questions refer to a region by any alias; the id, name and name_ko count as
+# aliases too. Matching ignores letter case.
+regions:
+  - id: busan
+    name: Busan
+    name_ko: 부산
+    aliases: [부산, busan, 부산리전, 부산 리전]
+  - id: jeju
+    name: Jeju
+    name_ko: 제주
+    aliases: [제주, jeju, 제주리전, 제주 리전]
+
+# A service is something that has a price per region.
+services:
+  - id: queue
+    name: Queue
+    name_ko: 큐
+    aliases: [queue, 큐, 메시지 큐]
+  - id: warehouse
+    name: Warehouse
+    name_ko: 웨어하우스
+    aliases: [warehouse, 웨어하우스, 데이터 웨어하우스]
+
+# One price row per region and service. Its source id is
+# "price/<region>/<service>", for example price/busan/queue.
+#
+# unit_price       price of one instance for one hour, as a whole number of
+#                  the smallest currency unit
+# billing_minutes  usage is rounded up to a multiple of this many minutes, then
+#                  charged pro rata (90 minutes with billing_minutes: 60 is
+#                  billed as 120 minutes)
+# currency         optional; overrides the default above for this row
+prices:
+  - {region: busan, service: queue, unit_price: 40, billing_minutes: 1}
+  - {region: busan, service: warehouse, unit_price: 900, billing_minutes: 60}
+  - {region: jeju, service: queue, unit_price: 55, billing_minutes: 1}
+  - {region: jeju, service: warehouse, unit_price: 1100, billing_minutes: 60}
+
+# A document is a text that questions can quote from. Its source id is
+# "doc/<id>", for example doc/release-note-7. Answers quote sentences
+# verbatim and cite them as [<id>#<n>], where n counts the sentences of the
+# text from 0.
+documents:
+  - id: release-note-7
+    title: 릴리스 노트 7
+    aliases: [릴리스 노트 7, 릴리스노트 7, 릴리스노트7]
+    text: |
+      이번 릴리스에서 큐의 기본 보존 기간이 3일에서 7일로 늘어났다.
+      원인은 주말 동안 소비자가 멈춘 팀에서 메시지 유실 신고가 반복된 것이다.
+      영향으로 큐 한 대의 디스크 사용량이 평균 2배가 되었다.
+      조치로 디스크 사용량 경보 기준을 80%에서 70%로 낮췄다.

@@ -1,0 +1,138 @@
+{{- if include "splicecache.monitoring.render" (dict "root" $ "section" .Values.prometheusRule) }}
+{{- $sel := include "splicecache.metricsSelector" . -}}
+{{- $t := .Values.prometheusRule.thresholds -}}
+{{- $extraLabels := .Values.prometheusRule.alertLabels -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "splicecache.fullname" . }}
+  namespace: {{ .Values.prometheusRule.namespace | default .Release.Namespace }}
+  labels:
+    {{- include "splicecache.labels" . | nindent 4 }}
+    {{- with .Values.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  # Thresholds come from prometheusRule.thresholds. They are starting points,
+  # not measured recommendations.
+  groups:
+    - name: splicecache.requests
+      rules:
+        - alert: SpliceCacheTargetDown
+          expr: up{ {{- $sel -}} } == 0
+          for: 5m
+          labels:
+            severity: critical
+            {{- with $extraLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: A SpliceCache instance cannot be scraped.
+            description: {{ `Prometheus has not been able to scrape {{ $labels.instance }} for 5 minutes.` | quote }}
+        - alert: SpliceCacheHighErrorRatio
+          expr: |-
+            sum(rate(splicecache_requests_total{ {{- $sel -}} ,status="error"}[5m]))
+              /
+            sum(rate(splicecache_requests_total{ {{- $sel -}} }[5m]))
+              > {{ $t.errorRatio }}
+          for: 10m
+          labels:
+            severity: warning
+            {{- with $extraLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: SpliceCache answers a high share of requests with an error.
+            description: {{ `{{ $value | humanizePercentage }} of requests ended with status "error" over the last 5 minutes.` | quote }}
+        - alert: SpliceCacheHighLatencyP95
+          expr: |-
+            histogram_quantile(0.95,
+              sum by (le) (rate(splicecache_request_duration_seconds_bucket{ {{- $sel -}} }[5m]))
+            ) > {{ $t.latencyP95Seconds }}
+          for: 10m
+          labels:
+            severity: warning
+            {{- with $extraLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: SpliceCache request latency is high.
+            description: {{ `The 95th percentile request latency is {{ $value | humanizeDuration }}.` | quote }}
+    - name: splicecache.storage
+      rules:
+        - alert: SpliceCacheStoreErrors
+          expr: sum by (op) (rate(splicecache_store_errors_total{ {{- $sel -}} }[5m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+            {{- with $extraLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: SpliceCache store operations are failing.
+            description: {{ `Store operation "{{ $labels.op }}" has been failing for 10 minutes ({{ $value | humanize }} errors per second). Check the connection to the store server and its memory.` | quote }}
+        - alert: SpliceCacheStoreWritesFailing
+          expr: sum(rate(splicecache_store_errors_total{ {{- $sel -}} ,op="publish"}[5m])) > 0
+          for: 5m
+          labels:
+            severity: critical
+            {{- with $extraLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: SpliceCache cannot write results to its store.
+            description: Writing computed results to the store has been failing for 5 minutes. Results computed in that time are not cached.
+        - alert: SpliceCachePublishRefused
+          expr: sum by (reason) (rate(splicecache_publish_refused_total{ {{- $sel -}} }[10m])) > {{ $t.publishRefusedPerSecond }}
+          for: 15m
+          labels:
+            severity: warning
+            {{- with $extraLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: SpliceCache refuses to publish many results.
+            description: {{ `Results are computed but not stored, reason "{{ $labels.reason }}" ({{ $value | humanize }} per second).` | quote }}
+    - name: splicecache.dependencies
+      rules:
+        - alert: SpliceCacheReuseVerificationMismatch
+          expr: sum(increase(splicecache_reuse_verified_total{ {{- $sel -}} ,outcome="mismatch"}[15m])) > 0
+          for: 0m
+          labels:
+            severity: critical
+            {{- with $extraLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: SpliceCache found a stored result that differs from its recomputation.
+            description: {{ `{{ $value | humanize }} sampled reuse verifications failed in the last 15 minutes. The server log names the operation and the entry.` | quote }}
+        - alert: SpliceCacheDependencyDegraded
+          expr: max by (instance) (splicecache_degraded{ {{- $sel -}} }) > 0
+          for: 5m
+          labels:
+            severity: warning
+            {{- with $extraLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: A SpliceCache dependency is degraded.
+            description: {{ `{{ $labels.instance }} reports {{ $value }} degraded dependencies. Run "splicecache-cli doctor" for details.` | quote }}
+        - alert: SpliceCacheReuseRejectionSpike
+          expr: |-
+            sum(rate(splicecache_reuse_rejected_total{ {{- $sel -}} }[10m]))
+              > {{ $t.reuseRejectionFactor }} * sum(rate(splicecache_reuse_rejected_total{ {{- $sel -}} }[6h] offset 10m))
+            and
+            sum(rate(splicecache_reuse_rejected_total{ {{- $sel -}} }[10m])) > {{ $t.reuseRejectionMinPerSecond }}
+          for: 15m
+          labels:
+            severity: warning
+            {{- with $extraLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: SpliceCache rejects far more reuse candidates than usual.
+            description: {{ `Reuse rejections run at {{ $value | humanize }} per second, well above the average of the previous 6 hours. The "reason" label of splicecache_reuse_rejected_total shows why.` | quote }}
+    {{- with .Values.prometheusRule.extraGroups }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

@@ -1,0 +1,53 @@
+# Standard mode with the bundled single store server. For evaluation: the
+# bundled store server has no replication and no failover.
+#
+# The store server is a key-value server that speaks RESP2 and supports
+# server-side scripts, sorted sets and an append-only file. The chart has no
+# default image for it. Replace the placeholder under store.image with an
+# image you have verified; its entrypoint must accept the path of a
+# configuration file as its only argument.
+#
+# Before installing, create the two Secrets this file refers to (the chart
+# README shows the commands):
+#
+#   splicecache-secrets   keys "credentials" and "scope-secret"
+#   splicecache-store     keys "store_url" and "store_auth.conf"
+#
+# With the release name "splicecache" the Service of the store server is
+# "splicecache-store", so the URL to keep under "store_url" is
+#   resp://:PASSWORD@splicecache-store:6379/0
+# and "store_auth.conf" holds the single line
+#   requirepass PASSWORD
+#
+# The embedding host name below is a placeholder. Replace it with your own.
+
+config:
+  mode: standard
+  semantic:
+    embedder: http
+    embeddings_url: http://embeddings.example.internal:8080/v1/embeddings
+    embedding_model: example-embedding-model
+
+secrets:
+  existingSecret: splicecache-secrets
+
+store:
+  enabled: true
+  image:
+    # Placeholder. Set the image of the store server you verified.
+    repository: registry.example.internal/store-server
+    tag: "replace-me"
+  auth:
+    existingSecret: splicecache-store
+    urlKey: store_url
+    authConfKey: store_auth.conf
+  maxmemory: 768mb
+  persistence:
+    enabled: true
+    size: 8Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 1Gi
+    limits:
+      memory: 1Gi

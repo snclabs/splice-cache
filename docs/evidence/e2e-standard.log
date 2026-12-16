@@ -1,0 +1,13 @@
+ok    check --profile local passes on the generated directory
+ok    doctor --strict passes (store reachable, durable, read-back works)
+ok    A: total 30000, two results computed
+ok    a reader may not bypass the cache (exit 3)
+ok    no credential is refused (exit 3)
+ok    with the store down, check still passes (it needs no running service)
+ok    after restarting both: B reuses the Alpha result stored before, computes only Gamma
+ok    info reports persistent remote storage
+ok    with the store down, a source-dependent question is refused as unavailable (exit 4)
+ok    the process stays alive (livez)
+ok    after the store returns: A is served entirely from stored results
+ok    the audit trail recorded the shutdown
+e2e-standard: all checks passed

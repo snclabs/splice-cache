@@ -1,0 +1,58 @@
+# Full mode: standard mode plus a model engine with verified prefix reuse.
+#
+# The pods do not become ready until prefix reuse was observed on the engine.
+# If they stay unready, run
+#   kubectl exec deploy/<name> -- splicecache-cli health
+# to see the reason.
+#
+# Before installing, create the two Secrets this file refers to (the chart
+# README shows the commands):
+#
+#   splicecache-secrets   keys "credentials", "scope-secret" and "admin-token"
+#   splicecache-store     key "store_url"
+#
+# The host and model names below are placeholders. Replace them with your own.
+
+config:
+  mode: full
+  server:
+    # Seconds the server waits for its dependencies before it logs that it
+    # is still not ready. It keeps checking afterwards.
+    startup_wait_s: 300
+  inference:
+    engine: vllm
+    base_url: http://model-engine.example.internal:8000/v1
+    model: example-model
+    # Full mode requires verified prefix reuse.
+    prefix_cache: required
+  semantic:
+    embedder: http
+    embeddings_url: http://embeddings.example.internal:8080/v1/embeddings
+    embedding_model: example-embedding-model
+
+secrets:
+  existingSecret: splicecache-secrets
+  keys:
+    credentials: credentials
+    scopeSecret: scope-secret
+    # If the model engine or the embedding service needs an API key, add it
+    # to the Secret and name its key here. A key named here must exist in
+    # the Secret, or the pod cannot mount its volume.
+    # inferenceApiKey: inference-api-key
+    # semanticApiKey: semantic-api-key
+    # Lets "kubectl exec ... splicecache-cli doctor --strict" authenticate.
+    adminToken: admin-token
+
+externalStore:
+  existingSecret: splicecache-store
+  urlKey: store_url
+
+replicaCount: 2
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 2Gi
+  limits:
+    cpu: "2"
+    memory: 2Gi

@@ -1,0 +1,40 @@
+# Mounts the secret files the standard-mode configuration refers to.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: splicecache
+spec:
+  template:
+    spec:
+      containers:
+        - name: splicecache
+          resources:
+            requests:
+              cpu: 500m
+              memory: 2Gi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          volumeMounts:
+            - name: secrets
+              mountPath: /run/secrets/splicecache
+              readOnly: true
+      volumes:
+        - name: secrets
+          projected:
+            # 0440: readable by the owner and by the pod's fsGroup only. The
+            # server refuses secret files that other users can read.
+            defaultMode: 288
+            sources:
+              - secret:
+                  name: splicecache-secrets
+                  items:
+                    - key: credentials
+                      path: credentials
+                    - key: scope-secret
+                      path: scope-secret
+              - secret:
+                  name: splicecache-store
+                  items:
+                    - key: store_url
+                      path: storage-url

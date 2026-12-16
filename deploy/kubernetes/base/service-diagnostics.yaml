@@ -1,0 +1,20 @@
+# The diagnostics listener: /livez, /readyz, /metrics (no authentication) and
+# /admin/v1/* (bearer token). Cluster-internal; do not route an Ingress here.
+apiVersion: v1
+kind: Service
+metadata:
+  name: splicecache-diagnostics
+  labels:
+    app.kubernetes.io/name: splicecache
+    app.kubernetes.io/instance: splicecache
+    app.kubernetes.io/component: diagnostics
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: splicecache
+    app.kubernetes.io/instance: splicecache
+  ports:
+    - name: diagnostics
+      port: 7412
+      targetPort: diagnostics
+      protocol: TCP

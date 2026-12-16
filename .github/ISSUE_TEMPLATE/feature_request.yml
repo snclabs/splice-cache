@@ -1,0 +1,34 @@
+name: Feature request
+description: Propose a change or an addition.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do and what stands in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The behaviour you would like, as seen by a user or an operator.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other ways to solve it, including what you do today.
+  - type: checkboxes
+    id: contracts
+    attributes:
+      label: Affected contracts
+      description: Tick what the proposal would change. See docs/operations/versioning.md.
+      options:
+        - label: "HTTP API (`/v1`)"
+        - label: "Configuration file (`version: 1`)"
+        - label: "Stored data or key layout (`sc:v1`)"
+        - label: "Command line of `splicecache-server` or `splicecache-cli`"
+        - label: "None of these, or not sure"

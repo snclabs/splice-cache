@@ -1,0 +1,45 @@
+# Standard mode: remote storage and required authentication.
+#
+# Adds one store server (for evaluation: no replication, no failover) and
+# mounts two Secrets that you create first; see secrets/README.md. Nothing in
+# this directory contains secret material.
+#
+#   kubectl kustomize deploy/kubernetes/overlays/standard     # render only
+#   kubectl apply -k deploy/kubernetes/overlays/standard      # create
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: splicecache
+
+resources:
+  - ../../base
+  - store.yaml
+
+# REQUIRED before applying: the image of the store server. There is no
+# default. Replace newName and newTag with the image of a RESP2 key-value
+# server that you have verified with SpliceCache; its entrypoint must accept
+# the path of a configuration file as its only argument.
+images:
+  - name: store-image
+    newName: set-the-store-image-in-kustomization.invalid/store-server
+    newTag: unset
+
+configMapGenerator:
+  # Replaces the demo configuration of the base.
+  - name: splicecache-config
+    behavior: replace
+    files:
+      - splicecache.yaml
+  - name: splicecache-store-config
+    files:
+      - store.conf
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: splicecache
+      app.kubernetes.io/managed-by: kustomize
+    includeSelectors: false
+    includeTemplates: true
+
+patches:
+  - path: patch-deployment.yaml

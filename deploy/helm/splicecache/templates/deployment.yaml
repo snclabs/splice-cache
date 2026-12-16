@@ -1,0 +1,231 @@
+{{- include "splicecache.validate" . -}}
+{{- $server := .Values.config.server | default dict -}}
+{{- $resp := .Values.config.resp | default dict -}}
+{{- $apiPort := $server.port | default 7410 | int -}}
+{{- $adminPort := $server.admin_port | default 7412 | int -}}
+{{- /* The diagnostics listener serves TLS when server.admin_tls is on. */ -}}
+{{- $probeScheme := ternary "HTTPS" "HTTP" ($server.admin_tls | default false) -}}
+{{- $secretDir := include "splicecache.secretDir" . -}}
+{{- $runtimeDir := include "splicecache.runtimeDir" . -}}
+{{- $mainSecret := include "splicecache.secrets.configured" . -}}
+{{- $storeSecret := include "splicecache.store.configured" . -}}
+{{- $inferenceKey := include "splicecache.secrets.key.inferenceApiKey" . -}}
+{{- $semanticKey := include "splicecache.secrets.key.semanticApiKey" . -}}
+{{- $adminTokenKey := include "splicecache.secrets.key.adminToken" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "splicecache.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "splicecache.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
+  {{- with .Values.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "splicecache.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        # A change of the rendered configuration starts a rolling update.
+        checksum/config: {{ include "splicecache.config" . | sha256sum }}
+        {{- if .Values.secrets.create }}
+        checksum/secret: {{ toJson .Values.secrets | sha256sum }}
+        {{- end }}
+        {{- if and .Values.store.enabled (not .Values.store.auth.existingSecret) }}
+        checksum/store-secret: {{ .Values.store.auth.password | toString | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "splicecache.podLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "splicecache.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automount }}
+      # The server finds its dependencies through its configuration, not
+      # through the service-discovery variables Kubernetes can inject.
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ include "splicecache.terminationGracePeriodSeconds" . }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: splicecache
+          image: {{ include "splicecache.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --config
+            - {{ include "splicecache.configDir" . }}/splicecache.yaml
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            # Used by splicecache-cli when it is run inside the pod.
+            - name: SPLICECACHE_ADDR
+              value: "127.0.0.1:{{ $apiPort }}"
+            - name: SPLICECACHE_ADMIN_ADDR
+              value: "127.0.0.1:{{ $adminPort }}"
+            {{- if $adminTokenKey }}
+            - name: SPLICECACHE_TOKEN_FILE
+              value: {{ $secretDir }}/admin-token
+            {{- else if eq .Values.config.mode "demo" }}
+            # Demo mode: the server writes a local admin credential here.
+            - name: SPLICECACHE_TOKEN_FILE
+              value: {{ $runtimeDir }}/local-{{ $apiPort }}.json
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ $apiPort }}
+              protocol: TCP
+            {{- if $resp.enabled }}
+            - name: resp
+              containerPort: {{ $resp.port | default 7411 | int }}
+              protocol: TCP
+            {{- end }}
+            - name: diagnostics
+              containerPort: {{ $adminPort }}
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: diagnostics
+              scheme: {{ $probeScheme }}
+            {{- toYaml .Values.probes.startup | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: diagnostics
+              scheme: {{ $probeScheme }}
+            {{- toYaml .Values.probes.liveness | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: diagnostics
+              scheme: {{ $probeScheme }}
+            {{- toYaml .Values.probes.readiness | nindent 12 }}
+          {{- with .Values.lifecycle }}
+          lifecycle:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: {{ include "splicecache.configDir" . }}
+              readOnly: true
+            {{- if or $mainSecret $storeSecret }}
+            - name: secrets
+              mountPath: {{ $secretDir }}
+              readOnly: true
+            {{- end }}
+            - name: runtime
+              mountPath: {{ $runtimeDir }}
+            - name: tmp
+              mountPath: /tmp
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "splicecache.fullname" . }}-config
+        {{- if or $mainSecret $storeSecret }}
+        - name: secrets
+          projected:
+            # 0440: readable by the owner and by the pod's fsGroup only. The
+            # server refuses secret files that other users can read.
+            defaultMode: 288
+            sources:
+              {{- if $mainSecret }}
+              - secret:
+                  name: {{ include "splicecache.secrets.name" . }}
+                  items:
+                    - key: {{ .Values.secrets.keys.credentials }}
+                      path: credentials
+                    - key: {{ .Values.secrets.keys.scopeSecret }}
+                      path: scope-secret
+                    {{- if $inferenceKey }}
+                    - key: {{ $inferenceKey }}
+                      path: inference-api-key
+                    {{- end }}
+                    {{- if $semanticKey }}
+                    - key: {{ $semanticKey }}
+                      path: semantic-api-key
+                    {{- end }}
+                    {{- if $adminTokenKey }}
+                    - key: {{ $adminTokenKey }}
+                      path: admin-token
+                    {{- end }}
+              {{- end }}
+              {{- if $storeSecret }}
+              - secret:
+                  name: {{ include "splicecache.storeUrl.secretName" . }}
+                  items:
+                    - key: {{ include "splicecache.storeUrl.secretKey" . }}
+                      path: storage-url
+              {{- end }}
+        {{- end }}
+        - name: runtime
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- range .Values.topologySpreadConstraints }}
+        {{- $constraint := deepCopy . }}
+        {{- if not (hasKey $constraint "labelSelector") }}
+        {{- $_ := set $constraint "labelSelector" (dict "matchLabels" (include "splicecache.selectorLabels" $ | fromYaml)) }}
+        {{- end }}
+        - {{- toYaml $constraint | nindent 10 }}
+        {{- end }}
+      {{- end }}

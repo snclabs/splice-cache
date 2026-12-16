@@ -1,0 +1,3094 @@
+openapi: 3.1.0
+info:
+  title: SpliceCache HTTP API
+  version: 0.1.0
+  summary: Partial-result cache server. API generation v1.
+  description: |
+    SpliceCache splits a question into independent computations, stores each
+    result under a key derived from its meaning, and recomputes only what is
+    missing. This document describes the two HTTP listeners of
+    `splicecache-server` 0.1.0 as implemented in `internal/api/http.go` and
+    `internal/core`.
+
+    ## Listeners
+
+    | Listener | Default address | Setting | Routes |
+    |---|---|---|---|
+    | API | `127.0.0.1:7410` | `server.bind`, `server.port` | `/v1/*` |
+    | Diagnostics | `127.0.0.1:7412` | `server.admin_bind`, `server.admin_port` | `/livez`, `/readyz`, `/metrics`, `/admin/v1/*` |
+
+    TLS (`server.tls_cert_file`, `server.tls_key_file`) applies to the API
+    listener. The diagnostics listener is plain HTTP unless
+    `server.admin_tls: true`, which serves it with the same certificate; it
+    should not be reachable from public networks either way. A third, optional listener speaks
+    RESP2; it is described in `api/README.md`.
+
+    ## Authentication and roles
+
+    Every `/v1/*` and `/admin/v1/*` route takes `Authorization: Bearer <token>`.
+    Tokens are looked up by SHA-256 digest in the credentials file
+    (`auth.credentials_file`); each line binds a token to an id, a role, a
+    tenant, an access group and a list of namespaces (`*` for any). Tenant and
+    group always come from that record, never from the request.
+
+    Roles are ordered `reader` < `operator` < `admin`. Each operation states
+    the lowest role it accepts in `x-required-role`.
+
+    | Role | May |
+    |---|---|
+    | reader | ask, plan, explain its own namespace's requests, read entry metadata, info, stats, slow log, ping |
+    | operator | also `cache: bypass` and `cache: refresh`, stored values in entry metadata, server-wide statistics, preview an invalidation, read a source, rebuild the index, doctor, sweep, check configuration |
+    | admin | also apply an invalidation, write a source, reload configuration, shut down |
+
+    In demo mode with `auth.required: false` (the demo default) a request
+    without a token is served as a `reader` of tenant `local` with default
+    namespace `demo`. Outside demo mode authentication cannot be switched off.
+    `/livez`, `/readyz` and `/metrics` take no credential.
+
+    ## Namespaces and scopes
+
+    A request works in one namespace: the `namespace` field or query
+    parameter, otherwise the first namespace of the credential (`default` if
+    the credential's first namespace is `*`). The server derives a scope from
+    tenant, access group, `auth.policy_epoch` and namespace with a keyed hash;
+    results, statistics, request records and conversation state are never
+    visible across scopes. A record of another scope is reported as
+    `404 NOT_FOUND`, exactly like one that does not exist.
+
+    ## Errors
+
+    Every error body is `{"error": {...}}` (schema `Error`). `retryable` tells
+    a client whether repeating the same request can succeed. Responses with
+    status 429 and 503 carry `Retry-After: 1`; 401 carries `WWW-Authenticate`.
+    `request_id` and `trace_id` are present when the error was produced after
+    a request id had been assigned (`/v1/ask` and `/v1/plan` past
+    authentication and body decoding); the same id is in `X-Request-Id`.
+
+    | HTTP | Code | Retryable | Meaning |
+    |---|---|---|---|
+    | 400 | `MISSING_QUERY` | no | `query` is empty |
+    | 400 | `BAD_CACHE_MODE` | no | `cache` is not one of the four modes |
+    | 400 | `BAD_RESPONSE_FORMAT` | no | `response_format` is not `text`, `table` or `json` |
+    | 400 | `BAD_NAMESPACE` | no | namespace has characters outside letters, digits, `-`, `_`, `.` or is longer than 128 |
+    | 400 | `BAD_CONVERSATION_ID` | no | same rule for `conversation_id` |
+    | 400 | `BAD_CONTEXT_REF` | no | same rule for `context_ref` |
+    | 400 | `BAD_TTL` | no | `ttl_s` is negative |
+    | 400 | `BAD_JSON` | no | body is not valid JSON or has an unknown field |
+    | 400 | `EMPTY_BODY` | no | a JSON body is required |
+    | 400 | `BAD_WINDOW` | no | `window` is not a duration |
+    | 400 | `BAD_SOURCE` | no | source id or payload is not a valid price row or document |
+    | 400 | `MISSING_SOURCE` | no | invalidation preview without `source` |
+    | 401 | `UNAUTHENTICATED` | no | missing or unknown bearer token |
+    | 403 | `FORBIDDEN` | no | the role is too low for the route |
+    | 403 | `NAMESPACE_FORBIDDEN` | no | the credential does not list the namespace |
+    | 403 | `CACHE_MODE_FORBIDDEN` | no | `bypass` or `refresh` asked by a reader |
+    | 403 | `CREDENTIAL_REVOKED` | no | the credential was withdrawn while the request ran; no answer is released |
+    | 404 | `NOT_FOUND` | no | no such request record, entry or source in this namespace |
+    | 404 | `PLAN_NOT_FOUND` | no | no such invalidation plan (expired, applied, or never issued) |
+    | 404 | `NO_SUCH_ROUTE` | no | unknown path or method |
+    | 404 | `METRICS_DISABLED` | no | `observability.metrics` is off |
+    | 408 | `CANCELLED` | no | the request was cancelled (the caller went away) |
+    | 409 | `CACHE_INCOMPLETE` | no | `cache: only` and at least one result is not stored |
+    | 409 | `VERSION_CONFLICT` | yes | a source kept changing while the answer was computed (more than `planner.max_replans` re-evaluations) |
+    | 409 | `PLAN_STALE` | no | the namespace or source changed after the invalidation was previewed |
+    | 413 | `QUERY_TOO_LARGE` | no | `query` exceeds `limits.max_query_bytes` |
+    | 413 | `REQUEST_TOO_LARGE` | no | body exceeds `server.max_request_bytes` |
+    | 422 | `NEEDS_CLARIFICATION` | no | a condition the answer depends on is missing or ambiguous; `question` holds the one question to put back, `missing_fields` the fields, `hint` the reason code |
+    | 422 | `UNSUPPORTED_QUERY` | no | no built-in rule covers the question and no model engine is configured |
+    | 422 | `PLAN_REJECTED` | no | the plan violates a limit (`planner.max_nodes`, `planner.max_depth`) or the registry |
+    | 422 | `NO_PRICE` | no | no price row for the service in the region |
+    | 422 | `NO_DOCUMENT` | no | the document is not registered in this namespace |
+    | 422 | `BAD_QUANTITY` | no | count or duration is not positive |
+    | 422 | `AMOUNT_OVERFLOW` | no | the amount cannot be represented |
+    | 422 | `CANNOT_COMBINE` | no | results cannot be combined (for example different currencies) |
+    | 422 | `CONFIG_INVALID` | no | configuration on disk is invalid; the running one was kept |
+    | 429 | `RATE_LIMITED` | yes | `limits.tenant_rate_per_s` reached for this namespace |
+    | 429 | `TENANT_BUSY` | yes | `limits.tenant_concurrent` computations already run for the tenant |
+    | 429 | `SERVER_BUSY` | yes | the computation queue (`limits.queue_limit`) is full |
+    | 429 | `NAMESPACE_LIMIT` | no | the server already tracks `resources.max_namespaces` scopes |
+    | 500 | `VERIFICATION_FAILED` | no | a computed result failed validation and was discarded (never stored, never returned) |
+    | 500 | `COMPUTE_FAILED` | yes | a computation this request had joined failed |
+    | 500 | `NO_EXECUTOR` | no | no executor for a registered operation |
+    | 500 | `ENCODING_FAILED` | no | the response could not be encoded |
+    | 500 | `STREAMING_UNSUPPORTED` | no | the connection cannot stream |
+    | 500 | `INTERNAL` | yes | a handler failed unexpectedly |
+    | 503 | `STORE_UNAVAILABLE` | yes | the result store is unreachable |
+    | 503 | `ENGINE_UNAVAILABLE` | yes | the model engine did not answer |
+    | 503 | `LEADER_TIMEOUT` | yes | another server owns the computation and did not finish within `limits.wait_for_leader_ms` |
+    | 503 | `SHUTTING_DOWN` | yes | the server is draining |
+    | 503 | `INDEX_REBUILD_FAILED` | yes | the index rebuild failed; the previous index was left in place |
+    | 504 | `DEADLINE_EXCEEDED` | yes | the request ran out of time |
+
+    Clarification reason codes carried in `hint` with `NEEDS_CLARIFICATION`:
+    `SHARED_QUANTITY`, `QUANTITY_COUNT_MISMATCH`, `UNFIXED_DURATION`,
+    `MISSING_REGION`, `MISSING_DURATION`, `NO_PRIOR_CONTEXT`,
+    `AMBIGUOUS_INHERITANCE`, `NOTHING_LEFT`, `INCOMPLETE_DISCOUNT`,
+    `DISCOUNT_TARGET`, `MISSING_TOPIC`.
+
+    ## Examples
+
+    The examples were captured from a `splicecache-server` 0.1.0 started in
+    demo mode (built-in catalog with fictional prices, in-process store).
+    Request ids, entry ids and elapsed times differ from run to run; in demo
+    mode entry ids also differ between server starts because the scope secret
+    is generated at start.
+servers:
+  - url: http://127.0.0.1:7410
+    description: API listener (server.port, default 7410)
+  - url: http://127.0.0.1:7412
+    description: Diagnostics listener (server.admin_port, default 7412)
+tags:
+  - name: API (port 7410)
+    description: Questions, plans, request records and read-only state. Served by the API listener.
+  - name: Diagnostics (port 7412)
+    description: Health, metrics and administration. Served by the diagnostics listener.
+security:
+  - bearerAuth: []
+
+paths:
+  /v1/ask:
+    servers:
+      - url: http://127.0.0.1:7410
+    post:
+      tags: [API (port 7410)]
+      operationId: ask
+      summary: Plan and answer one question
+      x-required-role: reader
+      description: |
+        Plans the question, looks every cacheable result up, computes what is
+        missing, combines the results and returns the answer.
+
+        With `stream: true` the response is `text/event-stream`. The HTTP
+        status is then always 200 once authentication and body decoding have
+        passed; any later failure, including validation of the request
+        fields, arrives as an `error` event. Events, in order:
+
+        1. `accepted` - `{"request_id": "..."}`. Sent after the request passed
+           validation and rate limiting.
+        2. `planned` - `{"request_id": "...", "nodes": <count>, "planner": "rules"|"model"|"single"}`.
+        3. `progress` - zero or more, one per result computed or joined:
+           `{"node": "<node id>", "action": "compute"|"join"}`. Reused results
+           and aggregates emit nothing.
+        4. `final` - the same object a non-streaming call returns (`Response`),
+           or `error` - `{"error": {...}}` (`Error` envelope). The stream ends
+           after either.
+
+        No event before `final` carries any part of the answer.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AskRequest'
+            examples:
+              question:
+                summary: A question with explanation of each node
+                value:
+                  query: 서울에서 Alpha와 Beta를 한 대씩 각각 100시간 쓰면 각각 얼마고 합계는?
+                  explain: true
+      responses:
+        '200':
+          description: The answer, or an event stream when `stream` was true.
+          headers:
+            X-Request-Id:
+              description: The request id (non-streaming responses only).
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Response'
+              examples:
+                A_nothing_stored:
+                  summary: "A, first question on an empty cache: both results computed and stored"
+                  description: "Request: `서울에서 Alpha와 Beta를 한 대씩 각각 100시간 쓰면 각각 얼마고 합계는?` with `explain: true`."
+                  value:
+                    request_id: req_9866ab7c1
+                    trace_id: req_9866ab7c1
+                    answer: Alpha 10,000원, Beta 20,000원이며 합계는 30,000원입니다.
+                    data:
+                      currency: KRW
+                      items:
+                      - amount: 10000
+                        label: Alpha
+                      - amount: 20000
+                        label: Beta
+                      total: 30000
+                    cache:
+                      status: miss
+                      mode: normal
+                      eligible: 2
+                      reused: 0
+                      computed: 2
+                      joined: 0
+                    work:
+                      planner_calls: 0
+                      leaf_executions: 2
+                      aggregate_ops: 1
+                      llm_calls: 0
+                      embedding_calls: 0
+                      replans: 0
+                    model_cache:
+                      status: unsupported
+                      cached_tokens: null
+                    nodes:
+                    - id: n1
+                      label: Alpha
+                      op: service_cost
+                      action: compute
+                      reason: no_entry
+                      source: demo/alpha/v1
+                      stored: true
+                    - id: n2
+                      label: Beta
+                      op: service_cost
+                      action: compute
+                      reason: no_entry
+                      source: demo/beta/v1
+                      stored: true
+                    - id: out
+                      label: each and total
+                      op: each_and_total
+                      depends_on:
+                      - n1
+                      - n2
+                      action: aggregate
+                    elapsed_ms: 0.189
+                B_partial:
+                  summary: "B, asked after A: the Alpha result is reused, Gamma is computed"
+                  description: "Request: `서울 기준 감마랑 알파를 한 대씩 100시간 돌리면 어느 쪽이 얼마나 비싸?` with `explain: true`. The wording of the Alpha part differs from A; the key is the same."
+                  value:
+                    request_id: req_9866ab7c2
+                    trace_id: req_9866ab7c2
+                    answer: Gamma가 Alpha보다 20,000원 더 비쌉니다.
+                    data:
+                      currency: KRW
+                      difference: 20000
+                      higher: Gamma
+                      lower: Alpha
+                    cache:
+                      status: partial
+                      mode: normal
+                      eligible: 2
+                      reused: 1
+                      computed: 1
+                      joined: 0
+                    work:
+                      planner_calls: 0
+                      leaf_executions: 1
+                      aggregate_ops: 1
+                      llm_calls: 0
+                      embedding_calls: 0
+                      replans: 0
+                    model_cache:
+                      status: unsupported
+                      cached_tokens: null
+                    nodes:
+                    - id: n1
+                      label: Gamma
+                      op: service_cost
+                      action: compute
+                      reason: no_entry
+                      source: demo/gamma/v1
+                      stored: true
+                    - id: n2
+                      label: Alpha
+                      op: service_cost
+                      action: reuse
+                      reason: exact
+                      source: demo/alpha/v1
+                      entry_id: 19574089dc95b3ca147e35bf996ed64c5be3d505e90b20a7bc6b6647c7a55327
+                    - id: out
+                      label: difference
+                      op: higher_and_delta
+                      depends_on:
+                      - n1
+                      - n2
+                      action: aggregate
+                    elapsed_ms: 0.174
+                C_full:
+                  summary: "C, asked after A and B: both results reused, only the sum is produced"
+                  description: "Request: `서울에서 Beta 한 대와 Gamma 한 대를 각각 100시간 쓴 총액은?` with `explain: true`."
+                  value:
+                    request_id: req_9866ab7c3
+                    trace_id: req_9866ab7c3
+                    answer: 합계는 50,000원입니다.
+                    data:
+                      currency: KRW
+                      items:
+                      - amount: 20000
+                        label: Beta
+                      - amount: 30000
+                        label: Gamma
+                      total: 50000
+                    cache:
+                      status: full
+                      mode: normal
+                      eligible: 2
+                      reused: 2
+                      computed: 0
+                      joined: 0
+                    work:
+                      planner_calls: 0
+                      leaf_executions: 0
+                      aggregate_ops: 1
+                      llm_calls: 0
+                      embedding_calls: 0
+                      replans: 0
+                    model_cache:
+                      status: unsupported
+                      cached_tokens: null
+                    nodes:
+                    - id: n1
+                      label: Beta
+                      op: service_cost
+                      action: reuse
+                      reason: exact
+                      source: demo/beta/v1
+                      entry_id: 6321b3573714026b8b004a4580f328c6fb56b18ef7b853c67b9850c7bda30130
+                    - id: n2
+                      label: Gamma
+                      op: service_cost
+                      action: reuse
+                      reason: exact
+                      source: demo/gamma/v1
+                      entry_id: 4c951315a5f1db68b1d4ec8a226f8796b1069ad6256421ff134894fc0affffa8
+                    - id: out
+                      label: total
+                      op: sum
+                      depends_on:
+                      - n1
+                      - n2
+                      action: aggregate
+                    elapsed_ms: 0.08
+                C_repeated:
+                  summary: "C asked again, without explain: the assembled answer is reused after its entries were checked again"
+                  value:
+                    request_id: req_9866ab7c4
+                    trace_id: req_9866ab7c4
+                    answer: 합계는 50,000원입니다.
+                    data:
+                      currency: KRW
+                      items:
+                      - amount: 20000
+                        label: Beta
+                      - amount: 30000
+                        label: Gamma
+                      total: 50000
+                    cache:
+                      status: full
+                      mode: normal
+                      eligible: 2
+                      reused: 2
+                      computed: 0
+                      joined: 0
+                      response_reused: true
+                    work:
+                      planner_calls: 0
+                      leaf_executions: 0
+                      aggregate_ops: 0
+                      llm_calls: 0
+                      embedding_calls: 0
+                      replans: 0
+                    model_cache:
+                      status: unsupported
+                      cached_tokens: null
+                    elapsed_ms: 0.008
+                similar_reused:
+                  summary: "A re-worded document question reuses a stored result found by similarity"
+                  description: "Captured on a demo server started with `semantic.min_similarity` set to 0.55. Stored first: `doc:ops-note-1 에서 Alpha 연결 대기가 길어진 원인을 알려줘`. Request: `doc:ops-note-1 에서 Alpha 연결 대기 시간이 길어진 원인 알려줘` with `explain: true`."
+                  value:
+                    request_id: req_80832ae82
+                    trace_id: req_80832ae82
+                    answer: '운영 노트 1: "원인은 Alpha 연결 풀의 최대 연결 수가 50으로 설정되어 연결 대기가 길어진 것이다." [ops-note-1#1]'
+                    data:
+                      documents:
+                      - doc: ops-note-1
+                        label: 운영 노트 1
+                        quotes:
+                        - index: 1
+                          text: 원인은 Alpha 연결 풀의 최대 연결 수가 50으로 설정되어 연결 대기가 길어진 것이다.
+                        rev: 1
+                      topic: alpha 연결 대기 시간이 길어진 원인
+                    cache:
+                      status: full
+                      mode: normal
+                      eligible: 1
+                      reused: 1
+                      computed: 0
+                      joined: 0
+                    work:
+                      planner_calls: 0
+                      leaf_executions: 0
+                      aggregate_ops: 1
+                      llm_calls: 0
+                      embedding_calls: 1
+                      replans: 0
+                    model_cache:
+                      status: unsupported
+                      cached_tokens: null
+                    nodes:
+                    - id: n1
+                      label: 운영 노트 1
+                      op: doc_evidence
+                      action: reuse
+                      reason: semantic
+                      source: demo/ops-note-1/v1
+                      entry_id: b83e5e1561bd71ea9fec6bb1e4c91d9c7b0d24ae41b50925aaebdbd1fdfef8fb
+                      similarity: 0.712
+                    - id: out
+                      label: summary
+                      op: evidence_compare
+                      depends_on:
+                      - n1
+                      action: aggregate
+                    elapsed_ms: 0.128
+                similar_rejected:
+                  summary: "A similar candidate is rejected because it answers another aspect"
+                  description: "Same server and stored result as the previous example. Request: `doc:ops-note-1 에서 Alpha 연결 대기가 길어진 영향을 알려줘` with `explain: true`. The candidate (about the cause) is listed under `rejected`; the result is computed."
+                  value:
+                    request_id: req_80832ae83
+                    trace_id: req_80832ae83
+                    answer: '운영 노트 1: "영향으로 주문 완료율이 18분 동안 7% 낮아졌다." [ops-note-1#3]'
+                    data:
+                      documents:
+                      - doc: ops-note-1
+                        label: 운영 노트 1
+                        quotes:
+                        - index: 3
+                          text: 영향으로 주문 완료율이 18분 동안 7% 낮아졌다.
+                        rev: 1
+                      topic: alpha 연결 대기가 길어진 영향을
+                    cache:
+                      status: miss
+                      mode: normal
+                      eligible: 1
+                      reused: 0
+                      computed: 1
+                      joined: 0
+                    work:
+                      planner_calls: 0
+                      leaf_executions: 1
+                      aggregate_ops: 1
+                      llm_calls: 0
+                      embedding_calls: 1
+                      replans: 0
+                    model_cache:
+                      status: unsupported
+                      cached_tokens: null
+                    nodes:
+                    - id: n1
+                      label: 운영 노트 1
+                      op: doc_evidence
+                      action: compute
+                      reason: no_entry
+                      source: demo/ops-note-1/v1
+                      stored: true
+                      rejected:
+                      - reason: aspect_differs
+                        similarity: 0.81
+                        entry_id: b83e5e1561bd71ea9fec6bb1e4c91d9c7b0d24ae41b50925aaebdbd1fdfef8fb
+                    - id: out
+                      label: summary
+                      op: evidence_compare
+                      depends_on:
+                      - n1
+                      action: aggregate
+                    elapsed_ms: 0.187
+                similar_rejected_wording:
+                  summary: "A similar candidate about another subject is rejected (default settings)"
+                  description: "Captured on a demo server with default settings. Stored first: `doc:ops-note-1 에서 주문 서비스 응답이 느려진 원인을 알려줘`. Request: `doc:ops-note-1 에서 결제 서비스 응답이 느려진 원인을 알려줘` with `explain: true`. The content words differ, so the candidate is rejected with `wording_differs`."
+                  value:
+                    request_id: req_9866ab7c12
+                    trace_id: req_9866ab7c12
+                    answer: '운영 노트 1: "원인은 Alpha 연결 풀의 최대 연결 수가 50으로 설정되어 연결 대기가 길어진 것이다." [ops-note-1#1]'
+                    data:
+                      documents:
+                      - doc: ops-note-1
+                        label: 운영 노트 1
+                        quotes:
+                        - index: 1
+                          text: 원인은 Alpha 연결 풀의 최대 연결 수가 50으로 설정되어 연결 대기가 길어진 것이다.
+                        rev: 1
+                      topic: 결제 서비스 응답이 느려진 원인을
+                    cache:
+                      status: miss
+                      mode: normal
+                      eligible: 1
+                      reused: 0
+                      computed: 1
+                      joined: 0
+                    work:
+                      planner_calls: 0
+                      leaf_executions: 1
+                      aggregate_ops: 1
+                      llm_calls: 0
+                      embedding_calls: 1
+                      replans: 0
+                    model_cache:
+                      status: unsupported
+                      cached_tokens: null
+                    nodes:
+                    - id: n1
+                      label: 운영 노트 1
+                      op: doc_evidence
+                      action: compute
+                      reason: no_entry
+                      source: demo/ops-note-1/v1
+                      stored: true
+                      rejected:
+                      - reason: wording_differs
+                        similarity: 0.829
+                        entry_id: c0b16ed10255e0a7655dd2bfc5f3105817a4f8bda6128c363201ee7c6e307e91
+                    - id: out
+                      label: summary
+                      op: evidence_compare
+                      depends_on:
+                      - n1
+                      action: aggregate
+                    elapsed_ms: 0.113
+            text/event-stream:
+              schema:
+                type: string
+                description: Server-sent events `accepted`, `planned`, `progress`*, then `final` or `error`.
+              examples:
+                partial:
+                  summary: One result reused, one computed
+                  description: "Request: `서울에서 Beta 한 대는 100시간, Alpha 한 대는 150시간 쓴 합계는?` with `stream: true`, asked after A."
+                  value: |
+                    event: accepted
+                    data: {"request_id":"req_9866ab7c7"}
+
+                    event: planned
+                    data: {"nodes":3,"planner":"rules","request_id":"req_9866ab7c7"}
+
+                    event: progress
+                    data: {"action":"compute","node":"n2"}
+
+                    event: final
+                    data: {"request_id":"req_9866ab7c7","trace_id":"req_9866ab7c7","answer":"합계는 35,000원입니다.","data":{"currency":"KRW","items":[{"amount":20000,"label":"Beta"},{"amount":15000,"label":"Alpha"}],"total":35000},"cache":{"status":"partial","mode":"normal","eligible":2,"reused":1,"computed":1,"joined":0},"work":{"planner_calls":0,"leaf_executions":1,"aggregate_ops":1,"llm_calls":0,"embedding_calls":0,"replans":0},"model_cache":{"status":"unsupported","cached_tokens":null},"elapsed_ms":0.234}
+                clarification:
+                  summary: A question that needs clarification ends with an error event
+                  value: |
+                    event: accepted
+                    data: {"request_id":"req_9866ab7c8"}
+
+                    event: error
+                    data: {"error":{"code":"NEEDS_CLARIFICATION","message":"the question is missing a condition the answer depends on","request_id":"req_9866ab7c8","trace_id":"req_9866ab7c8","retryable":false,"hint":"SHARED_QUANTITY","missing_fields":["minutes"],"question":"\"100시간\"이 대상 전체를 합친 값으로 읽힙니다. 대상별로 얼마씩인지 알려주세요."}}
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '408':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '413':
+          $ref: '#/components/responses/Error'
+        '422':
+          description: |
+            The question cannot be answered as asked. `NEEDS_CLARIFICATION`
+            carries exactly one `question`; nothing is computed or stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                clarification:
+                  summary: A shared quantity is not split by guessing
+                  description: "Request: `서울에서 Alpha와 Beta를 합쳐서 100시간 쓰면 합계는?`"
+                  value:
+                    error:
+                      code: NEEDS_CLARIFICATION
+                      message: the question is missing a condition the answer depends on
+                      request_id: req_9866ab7c5
+                      trace_id: req_9866ab7c5
+                      retryable: false
+                      hint: SHARED_QUANTITY
+                      missing_fields:
+                      - minutes
+                      question: '"100시간"이 대상 전체를 합친 값으로 읽힙니다. 대상별로 얼마씩인지 알려주세요.'
+                unsupported:
+                  summary: No rule covers the question and no engine is configured
+                  value:
+                    error:
+                      code: UNSUPPORTED_QUERY
+                      message: no built-in rule covers this question and no model engine is configured
+                      request_id: req_9866ab7ca
+                      trace_id: req_9866ab7ca
+                      retryable: false
+                      hint: ask about catalog services (region, count, duration) or registered documents, or configure inference.engine
+        '429':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '504':
+          $ref: '#/components/responses/Error'
+
+  /v1/plan:
+    servers:
+      - url: http://127.0.0.1:7410
+    post:
+      tags: [API (port 7410)]
+      operationId: plan
+      summary: Plan a question without computing or storing anything
+      x-required-role: reader
+      description: |
+        Takes the same body as `/v1/ask` and runs validation and planning
+        only. `stream`, `cache`, `ttl_s`, `explain` and `response_format` are
+        validated where `/v1/ask` validates them and otherwise have no
+        effect; the response is always JSON. The result has `plan` and
+        `sources` set, `cache.mode` is `plan`, `cache.status` is `bypass`,
+        and every leaf node is reported with action `compute_or_reuse`.
+        Planning a question the rules do not cover calls the model engine
+        when one is configured. No request record is kept, so the returned
+        id cannot be explained later.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AskRequest'
+      responses:
+        '200':
+          description: The plan.
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Response'
+              examples:
+                plan_A:
+                  summary: Plan of question A
+                  value:
+                    request_id: req_9866ab7c6
+                    trace_id: req_9866ab7c6
+                    answer: ''
+                    cache:
+                      status: bypass
+                      mode: plan
+                      eligible: 2
+                      reused: 0
+                      computed: 0
+                      joined: 0
+                    work:
+                      planner_calls: 0
+                      leaf_executions: 0
+                      aggregate_ops: 0
+                      llm_calls: 0
+                      embedding_calls: 0
+                      replans: 0
+                    model_cache:
+                      status: unsupported
+                      cached_tokens: null
+                    nodes:
+                    - id: n1
+                      label: Alpha
+                      op: service_cost
+                      action: compute_or_reuse
+                    - id: n2
+                      label: Beta
+                      op: service_cost
+                      action: compute_or_reuse
+                    - id: out
+                      label: each and total
+                      op: each_and_total
+                      depends_on:
+                      - n1
+                      - n2
+                      action: aggregate
+                    plan:
+                      plan_version: 1
+                      nodes:
+                      - id: n1
+                        op: service_cost
+                        args:
+                          count: 1
+                          minutes: 6000
+                          region: seoul
+                          service: alpha
+                        deps: []
+                        label: Alpha
+                        spans:
+                        - start: 13
+                          end: 18
+                          text: alpha
+                        - start: 0
+                          end: 6
+                          text: 서울
+                        - start: 30
+                          end: 40
+                          text: 한 대씩
+                        - start: 48
+                          end: 57
+                          text: 100시간
+                      - id: n2
+                        op: service_cost
+                        args:
+                          count: 1
+                          minutes: 6000
+                          region: seoul
+                          service: beta
+                        deps: []
+                        label: Beta
+                        spans:
+                        - start: 22
+                          end: 26
+                          text: beta
+                        - start: 0
+                          end: 6
+                          text: 서울
+                        - start: 30
+                          end: 40
+                          text: 한 대씩
+                        - start: 48
+                          end: 57
+                          text: 100시간
+                      - id: out
+                        op: each_and_total
+                        args: {}
+                        deps:
+                        - n1
+                        - n2
+                        label: each and total
+                      output: out
+                      lang: ko
+                      planner: rules
+                    sources:
+                    - price/seoul/alpha
+                    - price/seoul/beta
+                    notes:
+                    - 'plan only: nothing was computed or stored'
+                    elapsed_ms: 0
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '413':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+
+  /v1/requests/{id}/explain:
+    servers:
+      - url: http://127.0.0.1:7410
+    get:
+      tags: [API (port 7410)]
+      operationId: explainRequest
+      summary: Record of one earlier request
+      x-required-role: reader
+      description: |
+        Returns the sanitized record of a request of the caller's scope. The
+        record holds a hash of the question, not its text, unless
+        `observability.log_raw_queries` is on. Records live in a ring of
+        `limits.trace_buffer_size` requests per process; with a shared store
+        they are also copied to the store for `observability.trace_ttl_s`
+        seconds, asynchronously, so another server of the same deployment can
+        answer. Failed requests are recorded too (`status: error`).
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: A `request_id` returned by `/v1/ask` or by the RESP listener.
+          schema:
+            type: string
+        - $ref: '#/components/parameters/namespace'
+      responses:
+        '200':
+          description: The request record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Trace'
+              examples:
+                full:
+                  summary: Record of request C
+                  value:
+                    request_id: req_9866ab7c3
+                    trace_id: req_9866ab7c3
+                    time: '2026-12-16T19:34:21.188584598Z'
+                    interface: http
+                    query_sha256: 935b4978e808eb03
+                    planner: rules
+                    status: full
+                    cache:
+                      status: full
+                      mode: normal
+                      eligible: 2
+                      reused: 2
+                      computed: 0
+                      joined: 0
+                    work:
+                      planner_calls: 0
+                      leaf_executions: 0
+                      aggregate_ops: 1
+                      llm_calls: 0
+                      embedding_calls: 0
+                      replans: 0
+                    model_cache:
+                      status: unsupported
+                      cached_tokens: null
+                    nodes:
+                    - id: n1
+                      label: Beta
+                      op: service_cost
+                      action: reuse
+                      reason: exact
+                      source: demo/beta/v1
+                      entry_id: 6321b3573714026b8b004a4580f328c6fb56b18ef7b853c67b9850c7bda30130
+                    - id: n2
+                      label: Gamma
+                      op: service_cost
+                      action: reuse
+                      reason: exact
+                      source: demo/gamma/v1
+                      entry_id: 4c951315a5f1db68b1d4ec8a226f8796b1069ad6256421ff134894fc0affffa8
+                    - id: out
+                      label: total
+                      op: sum
+                      depends_on:
+                      - n1
+                      - n2
+                      action: aggregate
+                    elapsed_ms: 0.132
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /v1/entries/{id}:
+    servers:
+      - url: http://127.0.0.1:7410
+    get:
+      tags: [API (port 7410)]
+      operationId: getEntry
+      summary: Metadata of one stored result
+      x-required-role: reader
+      description: |
+        `id` is an `entry_id` from a node report: 64 hexadecimal characters.
+        The stored `value` is included for operators and admins only.
+        `current` is false when the namespace generation or a source revision
+        has moved since the entry was written (`stale_reason` says which).
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[0-9a-f]{64}$'
+        - $ref: '#/components/parameters/namespace'
+      responses:
+        '200':
+          description: Entry metadata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntryInfo'
+              examples:
+                reader:
+                  summary: As seen by a reader
+                  value:
+                    entry_id: 6321b3573714026b8b004a4580f328c6fb56b18ef7b853c67b9850c7bda30130
+                    namespace: demo
+                    op: service_cost
+                    op_version: 1
+                    label: Beta
+                    args:
+                      count: 1
+                      minutes: 6000
+                      region: seoul
+                      service: beta
+                    sources:
+                    - id: price/seoul/beta
+                      rev: 1
+                    state: ready
+                    created: '2026-12-16T19:34:21.136Z'
+                    expires: '2026-12-16T20:34:21.136Z'
+                    ttl_ms: 3599751
+                    generation: 1
+                    current: true
+                    size_bytes: 470
+                    compute_cost_us: 4
+                    hits_this_process: 3
+                    schema: 1
+                    policy: 1
+                admin:
+                  summary: As seen by an admin (with the stored value)
+                  value:
+                    entry_id: 6321b3573714026b8b004a4580f328c6fb56b18ef7b853c67b9850c7bda30130
+                    namespace: demo
+                    op: service_cost
+                    op_version: 1
+                    label: Beta
+                    args:
+                      count: 1
+                      minutes: 6000
+                      region: seoul
+                      service: beta
+                    sources:
+                    - id: price/seoul/beta
+                      rev: 1
+                    state: ready
+                    created: '2026-12-16T19:34:21.136Z'
+                    expires: '2026-12-16T20:34:21.136Z'
+                    ttl_ms: 3599744
+                    generation: 1
+                    current: true
+                    size_bytes: 470
+                    compute_cost_us: 4
+                    hits_this_process: 3
+                    schema: 1
+                    policy: 1
+                    value:
+                      kind: money
+                      label: Beta
+                      amount: 20000
+                      currency: KRW
+                      fields:
+                        count: 1
+                        minutes: 6000
+                        region: seoul
+                        service: beta
+                        source_rev: 1
+                        unit_price: 200
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+
+  /v1/info:
+    servers:
+      - url: http://127.0.0.1:7410
+    get:
+      tags: [API (port 7410)]
+      operationId: info
+      summary: Build, mode and current capabilities
+      x-required-role: reader
+      description: Operators and admins additionally receive `degraded` and `resources`.
+      responses:
+        '200':
+          description: Server information.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Info'
+              examples:
+                demo_reader:
+                  summary: Demo mode, reader
+                  value:
+                    catalog:
+                      documents: 2
+                      lexicon_version: 1
+                      regions: 2
+                      services: 3
+                      version: 1
+                    draining: false
+                    features:
+                      F01_decomposition: ready
+                      F02_per_node_caching: ready
+                      F03_cross_request_reuse: ready
+                      F04_semantic_candidates: ready
+                      F05_recompute_only_misses: ready
+                      F06_reassembly: ready
+                      F07_expiry_and_cleanup: ready
+                      F08_dependency_validation: ready
+                      F09_persistence: unavailable
+                      F10_model_prefix_reuse: unavailable
+                    inference:
+                      configured: false
+                      prefix_reuse: unsupported
+                    limits:
+                      max_concurrent: 256
+                      max_depth: 4
+                      max_nodes: 32
+                      max_parallel: 4
+                      max_query_bytes: 8192
+                      max_request_bytes: 262144
+                      queue_limit: 1024
+                      request_timeout_ms: 60000
+                      tenant_concurrent: 64
+                      tenant_rate_per_s: 0
+                    mode: demo
+                    name: SpliceCache
+                    principal:
+                      default_namespace: demo
+                      role: reader
+                    semantic:
+                      condition_check: true
+                      embedder: builtin
+                      enabled: true
+                      min_similarity: 0.82
+                      model: splicecache-lexical-1
+                      status: ok
+                      top_k: 8
+                    status: ok
+                    storage:
+                      backend: memory
+                      default_ttl_s: 3600
+                      max_entry_bytes: 1048576
+                      max_namespace_bytes: 536870912
+                      persistent: false
+                      read_consistency: strict
+                      status: ok
+                    version:
+                      release: 0.1.0
+                      commit: unknown
+                      build_date: unknown
+                      go: go1.27.5
+                      os: linux
+                      arch: amd64
+                      api: v1
+                      data_schema: 1
+                      config_schema: 1
+                      plan_contract: 1
+                      policy: 1
+                      index_layout: 1
+        '401':
+          $ref: '#/components/responses/Error'
+
+  /v1/stats:
+    servers:
+      - url: http://127.0.0.1:7410
+    get:
+      tags: [API (port 7410)]
+      operationId: stats
+      summary: Traffic and storage of the caller's namespace
+      x-required-role: reader
+      description: |
+        `namespace` is always present. `server` (whole process) is added for
+        operators and admins. Windowed figures cover at most the last 15
+        minutes in 10-second steps. `errors` counts requests that failed with
+        a 5xx status; refusals such as 422 are requests, not errors.
+      parameters:
+        - $ref: '#/components/parameters/namespace'
+        - name: window
+          in: query
+          description: A Go duration such as `30s`, `5m`, `15m`. Default `5m`; values above 15 minutes are cut to 15 minutes; `0` reports since start.
+          schema:
+            type: string
+            default: 5m
+      responses:
+        '200':
+          description: Statistics.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Stats'
+              examples:
+                reader:
+                  summary: A reader's view after the example requests
+                  value:
+                    namespace:
+                      budget_bytes: 536870912
+                      executions:
+                        service_cost/Alpha: 2
+                        service_cost/Beta: 1
+                        service_cost/Gamma: 1
+                      index_vectors: 0
+                      namespace: demo
+                      since_start:
+                        window_s: 0
+                        requests: 8
+                        errors: 0
+                        error_rate: 0
+                        requests_per_second: 0
+                        eligible_nodes: 10
+                        reused_nodes: 6
+                        computed_nodes: 4
+                        joined_nodes: 0
+                        node_reuse_rate: 0.6
+                        p50_ms: 0.072
+                        p95_ms: 0.288
+                        p99_ms: 0.288
+                        mean_ms: 0.102751875
+                      stored_bytes: 1886
+                      stored_entries: 4
+                      window:
+                        window_s: 300
+                        requests: 8
+                        errors: 0
+                        error_rate: 0
+                        requests_per_second: 0.027
+                        eligible_nodes: 10
+                        reused_nodes: 6
+                        computed_nodes: 4
+                        joined_nodes: 0
+                        node_reuse_rate: 0.6
+                        p50_ms: 0.072
+                        p95_ms: 0.288
+                        p99_ms: 0.288
+                        mean_ms: 0.102751875
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+
+  /v1/slowlog:
+    servers:
+      - url: http://127.0.0.1:7410
+    get:
+      tags: [API (port 7410)]
+      operationId: slowlog
+      summary: Recent slow requests
+      x-required-role: reader
+      description: |
+        Requests that took at least `observability.slowlog_ms` (default 250;
+        0 turns the log off), newest first, from a ring of
+        `limits.slowlog_buffer_size` entries per process. Requests answered by
+        the per-thread path of the RESP listener are not entered. Operators
+        and admins may pass `namespace=*` to list every scope.
+      parameters:
+        - $ref: '#/components/parameters/namespace'
+        - name: limit
+          in: query
+          description: 1 to 1000. Anything else means 20.
+          schema:
+            type: integer
+            default: 20
+      responses:
+        '200':
+          description: Slow requests.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entries]
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SlowEntry'
+              examples:
+                empty:
+                  value:
+                    entries: []
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+
+  /v1/ping:
+    servers:
+      - url: http://127.0.0.1:7410
+    get:
+      tags: [API (port 7410)]
+      operationId: ping
+      summary: Authenticated liveness check
+      x-required-role: reader
+      responses:
+        '200':
+          description: The server answered and the credential is accepted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reply, version]
+                properties:
+                  reply:
+                    type: string
+                    const: PONG
+                  version:
+                    type: string
+                    description: Release version.
+              examples:
+                pong:
+                  value:
+                    reply: PONG
+                    version: 0.1.0
+        '401':
+          $ref: '#/components/responses/Error'
+
+  /livez:
+    servers:
+      - url: http://127.0.0.1:7412
+    get:
+      tags: [Diagnostics (port 7412)]
+      operationId: livez
+      summary: Liveness of this process
+      description: Reflects this process only, never a dependency. No credential.
+      security: []
+      responses:
+        '200':
+          description: The process is running.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    const: alive
+              examples:
+                alive:
+                  value:
+                    status: alive
+
+  /readyz:
+    servers:
+      - url: http://127.0.0.1:7412
+    get:
+      tags: [Diagnostics (port 7412)]
+      operationId: readyz
+      summary: Readiness to serve
+      description: |
+        Not ready while starting, while draining, or while the result store is
+        reported unreachable. In `full` mode the server becomes ready only
+        after the strict doctor run passed. No credential.
+      security: []
+      responses:
+        '200':
+          description: Ready. `degraded` lists dependencies currently failing (never `store` while ready).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, degraded]
+                properties:
+                  status:
+                    type: string
+                    const: ready
+                  degraded:
+                    type: object
+                    description: Dependency name (`embedding`, `engine`, `store_writes`) to reason. `store_writes` means results could not be written to the store; reads still work.
+                    additionalProperties:
+                      type: string
+              examples:
+                ready:
+                  value:
+                    degraded: {}
+                    status: ready
+        '503':
+          description: Not ready.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, reason]
+                properties:
+                  status:
+                    type: string
+                    const: not_ready
+                  reason:
+                    type: string
+
+  /metrics:
+    servers:
+      - url: http://127.0.0.1:7412
+    get:
+      tags: [Diagnostics (port 7412)]
+      operationId: metrics
+      summary: Metrics in the plain-text exposition format (version 0.0.4)
+      description: |
+        No credential. Label values come from small closed sets only; no
+        request id, user, question text or key ever appears in a label.
+
+        Counters: `splicecache_requests_total{interface,status}`,
+        `splicecache_nodes_total{action}`,
+        `splicecache_reuse_rejected_total{reason}`,
+        `splicecache_store_errors_total{op}`,
+        `splicecache_publish_refused_total{reason}`,
+        `splicecache_engine_calls_total{kind,outcome}`,
+        `splicecache_entries_removed_total{cause}`,
+        `splicecache_auth_failures_total{interface}`,
+        `splicecache_reuse_verified_total{kind,outcome}`,
+        `splicecache_model_cached_tokens_total`,
+        `splicecache_model_prompt_tokens_total`.
+        Histogram: `splicecache_request_duration_seconds`.
+        Gauges: `splicecache_in_flight`, `splicecache_queued`,
+        `splicecache_uptime_seconds`, `splicecache_flights`,
+        `splicecache_scopes`, `splicecache_index_vectors`,
+        `splicecache_degraded`, and `splicecache_cache_bytes` (in-process
+        store) or `splicecache_local_tier_bytes` (shared store with a local
+        tier).
+      security: []
+      responses:
+        '200':
+          description: Metrics.
+          content:
+            text/plain:
+              schema:
+                type: string
+              examples:
+                excerpt:
+                  summary: Excerpt
+                  value: |
+                    # HELP splicecache_requests_total Requests by interface and cache outcome.
+                    # TYPE splicecache_requests_total counter
+                    splicecache_requests_total{interface="http",status="bypass"} 1
+                    splicecache_requests_total{interface="http",status="error"} 2
+                    splicecache_requests_total{interface="http",status="full"} 3
+                    splicecache_requests_total{interface="http",status="miss"} 1
+                    splicecache_requests_total{interface="http",status="partial"} 2
+                    # HELP splicecache_nodes_total Plan nodes by how they were satisfied.
+                    # TYPE splicecache_nodes_total counter
+                    splicecache_nodes_total{action="aggregate"} 4
+                    splicecache_nodes_total{action="compute"} 4
+                    splicecache_nodes_total{action="reuse_exact"} 8
+        '404':
+          description: '`METRICS_DISABLED`: `observability.metrics` is off.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
+  /admin/v1/invalidations/preview:
+    servers:
+      - url: http://127.0.0.1:7412
+    post:
+      tags: [Diagnostics (port 7412)]
+      operationId: previewInvalidation
+      summary: Report what an invalidation would remove and issue a plan for it
+      x-required-role: operator
+      description: |
+        Changes nothing except storing the plan for `limits.preview_ttl_s`
+        seconds (default 120). `source` is a source id such as
+        `price/seoul/alpha` or `doc/ops-note-1`, or `*` for the whole
+        namespace. For a single source, `affected_entries` counts the entries
+        computed from it and everything built on those (capped at 20,000,
+        then `affected_truncated` is true). For `*` it is the number of
+        entries stored in the namespace.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [source]
+              properties:
+                namespace:
+                  $ref: '#/components/schemas/Name'
+                source:
+                  type: string
+            examples:
+              one_source:
+                value:
+                  source: price/seoul/alpha
+      responses:
+        '200':
+          description: The plan.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidationPlan'
+              examples:
+                one_source:
+                  value:
+                    plan_id: inv_9866ab7c117
+                    namespace: demo
+                    source: price/seoul/alpha
+                    source_revision: 1
+                    generation: 1
+                    affected_entries: 2
+                    affected_truncated: false
+                    sample_entries:
+                    - 19574089dc95b3ca147e35bf996ed64c5be3d505e90b20a7bc6b6647c7a55327
+                    - 81fe585ce8140d19dbe7389013a24f2531c3979480a396853e06dce968c0165e
+                    expires: '2026-12-16T19:36:21.824561898Z'
+                    created_by: local-admin
+                    scope_wide: 'no'
+                whole_namespace:
+                  value:
+                    plan_id: inv_9866ab7c118
+                    namespace: demo
+                    source: '*'
+                    source_revision: 0
+                    generation: 1
+                    affected_entries: 8
+                    affected_truncated: false
+                    expires: '2026-12-16T19:36:21.890706728Z'
+                    created_by: local-admin
+                    scope_wide: 'yes'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+
+  /admin/v1/invalidations/apply:
+    servers:
+      - url: http://127.0.0.1:7412
+    post:
+      tags: [Diagnostics (port 7412)]
+      operationId: applyInvalidation
+      summary: Carry out a previewed invalidation
+      x-required-role: admin
+      description: |
+        Applies the plan only if the namespace generation and, for a single
+        source, the source revision are still the ones the preview saw;
+        otherwise `409 PLAN_STALE` and the plan is discarded. A plan can be
+        applied once.
+
+        Single source: the source gets a new revision with unchanged data, so
+        every key derived from the old revision stops matching, and the
+        affected entries are deleted. Whole namespace (`*`): the generation is
+        incremented first, which makes every existing entry unreadable at
+        once, then entries of older generations are deleted in batches.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [plan_id]
+              properties:
+                namespace:
+                  $ref: '#/components/schemas/Name'
+                plan_id:
+                  type: string
+                  description: The `plan_id` returned by the preview.
+            examples:
+              apply:
+                value:
+                  plan_id: inv_9866ab7c117
+      responses:
+        '200':
+          description: What was done.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [plan_id, namespace, source, removed_entries]
+                properties:
+                  plan_id:
+                    type: string
+                  namespace:
+                    type: string
+                  source:
+                    type: string
+                  removed_entries:
+                    type: integer
+                  source_revision:
+                    type: integer
+                    description: New revision of the source (single-source plans).
+                  generation:
+                    type: integer
+                    description: New generation of the namespace (plans for `*`).
+              examples:
+                one_source:
+                  value:
+                    namespace: demo
+                    plan_id: inv_9866ab7c117
+                    removed_entries: 2
+                    source: price/seoul/alpha
+                    source_revision: 2
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+
+  /admin/v1/sources/{id}:
+    servers:
+      - url: http://127.0.0.1:7412
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: |
+          Source id. It contains slashes and is taken as the whole rest of the
+          path, unescaped: `price/<region>/<service>` or `doc/<document id>`,
+          for example `/admin/v1/sources/price/seoul/alpha`.
+        schema:
+          type: string
+        examples:
+          price:
+            value: price/seoul/alpha
+          doc:
+            value: doc/ops-note-1
+      - $ref: '#/components/parameters/namespace'
+    get:
+      tags: [Diagnostics (port 7412)]
+      operationId: getSource
+      summary: Current revision of a source
+      x-required-role: operator
+      description: Returns the revision stored for the namespace, or revision 1 from the catalog when none was stored.
+      responses:
+        '200':
+          description: The source row.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceRow'
+              examples:
+                price:
+                  value:
+                    id: price/seoul/alpha
+                    rev: 1
+                    data:
+                      unit_price: 100
+                      currency: KRW
+                      billing_minutes: 1
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+    put:
+      tags: [Diagnostics (port 7412)]
+      operationId: putSource
+      summary: Store a new revision of a source
+      x-required-role: admin
+      description: |
+        The body is the payload of the row. The new revision is one above the
+        higher of the stored revision and the catalog's. Results computed from
+        earlier revisions stop being reachable at once, because their keys
+        name the revision they read; they and everything built on them are
+        then deleted. Sources of other ids are not affected.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/PricePayload'
+                - $ref: '#/components/schemas/DocPayload'
+            examples:
+              price:
+                value:
+                  unit_price: 120
+                  currency: KRW
+                  billing_minutes: 1
+      responses:
+        '200':
+          description: The new revision.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [source, revision, namespace, removed_entries]
+                properties:
+                  source:
+                    type: string
+                  revision:
+                    type: integer
+                  namespace:
+                    type: string
+                  removed_entries:
+                    type: integer
+              examples:
+                price:
+                  value:
+                    namespace: demo
+                    removed_entries: 0
+                    revision: 3
+                    source: price/seoul/alpha
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '413':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+
+  /admin/v1/index/rebuild:
+    servers:
+      - url: http://127.0.0.1:7412
+    post:
+      tags: [Diagnostics (port 7412)]
+      operationId: rebuildIndex
+      summary: Rebuild the candidate index of a namespace from stored entries
+      x-required-role: operator
+      description: |
+        Re-derives the in-process similarity index of the namespace from the
+        stored entries, embedding again those whose recorded embedding model
+        or index layout differs, and swaps it in when complete. On failure the
+        previous index stays. The index is derived data: losing it costs
+        candidates, never correctness. No request body.
+      parameters:
+        - $ref: '#/components/parameters/namespace'
+      responses:
+        '200':
+          description: Rebuilt.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [namespace, vectors, elapsed_ms, embedding_model]
+                properties:
+                  namespace:
+                    type: string
+                  vectors:
+                    type: integer
+                  elapsed_ms:
+                    type: integer
+                  embedding_model:
+                    type: string
+              examples:
+                rebuilt:
+                  value:
+                    elapsed_ms: 0
+                    embedding_model: splicecache-lexical-1
+                    namespace: demo
+                    vectors: 6
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+
+  /admin/v1/doctor:
+    servers:
+      - url: http://127.0.0.1:7412
+    post:
+      tags: [Diagnostics (port 7412)]
+      operationId: doctor
+      summary: Examine the running server and its dependencies
+      x-required-role: operator
+      description: |
+        Runs the checks `configuration`, `credentials file`,
+        `scope secret file`, `store reachable`, `store write and read`,
+        `store durability`, `embedding`, `model engine` and
+        `model prefix reuse`. It writes only inside a throwaway diagnostic
+        scope and calls the model engine only with synthetic text. `ok` is
+        false when a required check failed; with `strict=true` also when any
+        check failed or a required check is `WARN` or `UNKNOWN`. The HTTP
+        status is 200 either way. No request body.
+      parameters:
+        - name: strict
+          in: query
+          description: Only the literal value `true` turns strict mode on.
+          schema:
+            type: string
+            enum: ['true', 'false']
+      responses:
+        '200':
+          description: The findings.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DoctorResult'
+              examples:
+                demo:
+                  value:
+                    checks:
+                    - name: configuration
+                      status: PASS
+                      detail: mode demo, schema 1
+                      required: true
+                    - name: credentials file
+                      status: SKIP
+                      detail: not configured (demo mode generates a local secret)
+                      required: false
+                    - name: scope secret file
+                      status: SKIP
+                      detail: not configured (demo mode generates a local secret)
+                      required: false
+                    - name: store reachable
+                      status: PASS
+                      detail: memory
+                      required: true
+                    - name: store write and read
+                      status: PASS
+                      detail: conditional write, read and delete in an isolated diagnostic scope
+                      required: true
+                    - name: store durability
+                      status: SKIP
+                      detail: in-process storage; results do not survive a restart
+                      required: false
+                    - name: embedding
+                      status: PASS
+                      detail: splicecache-lexical-1, 384 dimensions
+                      required: true
+                    - name: model engine
+                      status: SKIP
+                      detail: no engine configured
+                      required: false
+                    - name: model prefix reuse
+                      status: SKIP
+                      detail: no engine configured
+                      required: false
+                    diagnostic_scope: diag-9866ab7c119
+                    mode: demo
+                    ok: true
+                    strict: false
+                    summary:
+                      PASS: 4
+                      SKIP: 5
+                    version: 0.1.0
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+
+  /admin/v1/sweep:
+    servers:
+      - url: http://127.0.0.1:7412
+    post:
+      tags: [Diagnostics (port 7412)]
+      operationId: sweep
+      summary: Run one housekeeping pass now
+      x-required-role: operator
+      description: |
+        Removes expired entries and enforces `storage.max_namespace_bytes` for
+        every scope this process has seen and, with the remote store, every
+        scope registered in the store. The same pass runs every 15
+        seconds on its own. No request body.
+      responses:
+        '200':
+          description: Counts of removed entries.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [expired, evicted]
+                properties:
+                  expired:
+                    type: integer
+                  evicted:
+                    type: integer
+              examples:
+                nothing:
+                  value:
+                    evicted: 0
+                    expired: 0
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+
+  /admin/v1/config/check:
+    servers:
+      - url: http://127.0.0.1:7412
+    post:
+      tags: [Diagnostics (port 7412)]
+      operationId: checkConfig
+      summary: Validate the configuration on disk without applying it
+      x-required-role: operator
+      description: Loads the file the server was started with, layered with the same environment and options, and reports every problem. No request body.
+      responses:
+        '200':
+          description: Result of the validation.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, path, problems]
+                properties:
+                  ok:
+                    type: boolean
+                  path:
+                    type: string
+                    description: Configuration file in use; empty when the server runs on defaults.
+                  problems:
+                    type: [array, 'null']
+                    items:
+                      $ref: '#/components/schemas/ConfigProblem'
+              examples:
+                ok:
+                  value:
+                    ok: true
+                    path: ''
+                    problems: null
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+
+  /admin/v1/config/reload:
+    servers:
+      - url: http://127.0.0.1:7412
+    post:
+      tags: [Diagnostics (port 7412)]
+      operationId: reloadConfig
+      summary: Apply the reloadable settings from disk and re-read credentials
+      x-required-role: admin
+      description: |
+        If the configuration on disk is invalid nothing changes (422).
+        Otherwise the reloadable keys that differ are applied and listed in
+        `applied`; differing keys that need a restart are listed in
+        `restart_required` and left alone. The semantic policy file
+        (`semantic.policy_file`), when configured, is applied again; a policy
+        file that cannot be applied counts as an invalid configuration. The
+        credentials file is re-read; a credential that was removed or changed
+        stops working, including for requests in flight. No request body.
+
+        Reloadable keys: `storage.default_ttl_s`, `storage.max_entry_bytes`,
+        `storage.max_namespace_bytes`, `storage.response_cache`,
+        `planner.max_parallel`, `planner.max_nodes`, `planner.max_depth`,
+        `planner.max_replans`, `semantic.top_k`, `semantic.min_similarity`,
+        `limits.queue_limit`,
+        `limits.tenant_concurrent`, `limits.tenant_rate_per_s`,
+        `limits.tenant_burst`, `limits.max_query_bytes`, `limits.leaf_retries`,
+        `limits.wait_for_leader_ms`, `observability.log_raw_queries`,
+        `observability.slowlog_ms`, `observability.trace_ttl_s`,
+        `observability.verify_sample_rate`, `server.request_timeout_ms`,
+        `resources.max_entries_per_namespace`, `resources.max_namespaces`.
+      responses:
+        '200':
+          description: Applied.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, applied, restart_required, credentials_error]
+                properties:
+                  ok:
+                    type: boolean
+                  applied:
+                    type: [array, 'null']
+                    items:
+                      type: string
+                  restart_required:
+                    type: [array, 'null']
+                    items:
+                      type: string
+                  credentials_error:
+                    type: string
+                    description: Empty unless the credentials file was rejected; the previous table then stays in use.
+              examples:
+                nothing_changed:
+                  value:
+                    applied: null
+                    credentials_error: ''
+                    ok: true
+                    restart_required: null
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '422':
+          description: The configuration on disk is invalid; the running one was kept.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, problems]
+                properties:
+                  error:
+                    $ref: '#/components/schemas/Error'
+                  problems:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ConfigProblem'
+
+  /admin/v1/shutdown:
+    servers:
+      - url: http://127.0.0.1:7412
+    post:
+      tags: [Diagnostics (port 7412)]
+      operationId: shutdown
+      summary: Stop the server after a grace period
+      x-required-role: admin
+      description: |
+        Readiness is withdrawn, new questions are refused with
+        `503 SHUTTING_DOWN`, work in progress may finish within the grace
+        period, then remaining connections are closed. The body is optional;
+        without `grace_s` the grace period is `server.graceful_shutdown_s`.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                grace_s:
+                  type: integer
+                  minimum: 0
+      responses:
+        '202':
+          description: Shutdown started.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, grace_s]
+                properties:
+                  status:
+                    type: string
+                    const: shutting_down
+                  grace_s:
+                    type: integer
+              examples:
+                accepted:
+                  value:
+                    grace_s: 2
+                    status: shutting_down
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        `Authorization: Bearer <token>`. Tokens are issued with
+        `splicecache-server token`; the credentials file stores only their
+        SHA-256 digests.
+
+  parameters:
+    namespace:
+      name: namespace
+      in: query
+      required: false
+      description: Namespace to work in. Default is the credential's first namespace (`default` if that is `*`).
+      schema:
+        $ref: '#/components/schemas/Name'
+
+  responses:
+    Error:
+      description: Structured error. See the error table in the introduction for the codes each status can carry.
+      headers:
+        X-Request-Id:
+          description: Present when the error carries a `request_id`.
+          schema:
+            type: string
+        Retry-After:
+          description: '`1`, on status 429 and 503.'
+          schema:
+            type: string
+        WWW-Authenticate:
+          description: '`Bearer realm="splicecache"`, on status 401.'
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            unauthenticated:
+              value:
+                error:
+                  code: UNAUTHENTICATED
+                  message: a valid bearer token is required
+                  retryable: false
+            forbidden:
+              value:
+                error:
+                  code: FORBIDDEN
+                  message: this operation needs the operator role
+                  retryable: false
+            cache_incomplete:
+              value:
+                error:
+                  code: CACHE_INCOMPLETE
+                  message: 1 of 1 results are not cached and cache=only forbids computing them
+                  request_id: req_9866ab7c9
+                  trace_id: req_9866ab7c9
+                  retryable: false
+            bad_json:
+              value:
+                error:
+                  code: BAD_JSON
+                  message: 'the body is not valid: json: unknown field "question"'
+                  retryable: false
+
+  schemas:
+    Name:
+      type: string
+      description: Letters, digits, `-`, `_` and `.` only; 1 to 128 characters.
+      pattern: '^[A-Za-z0-9._-]{1,128}$'
+
+    AskRequest:
+      type: object
+      description: Body of `POST /v1/ask` and `POST /v1/plan`. Unknown fields are rejected with `400 BAD_JSON`.
+      additionalProperties: false
+      required: [query]
+      properties:
+        query:
+          type: string
+          description: The question. At most `limits.max_query_bytes` bytes (default 8192).
+        namespace:
+          description: Namespace to work in; must be granted to the credential. Empty means the credential's default.
+          oneOf:
+            - $ref: '#/components/schemas/Name'
+            - type: string
+              const: ''
+        conversation_id:
+          description: |
+            Ties the request to a conversation so that a follow-up ("without
+            Beta", "for 150 hours instead") can inherit the conditions of the
+            last answered question of the same conversation and scope. State is
+            kept for `limits.conversation_ttl_s` seconds (default 1800). Only a
+            completed answer updates it.
+          oneOf:
+            - $ref: '#/components/schemas/Name'
+            - type: string
+              const: ''
+        context_ref:
+          description: |
+            Id of a registered document to give to the model as context. It is
+            used only by questions answered through the model engine
+            (`llm_answer` nodes) and is part of their key.
+          oneOf:
+            - $ref: '#/components/schemas/Name'
+            - type: string
+              const: ''
+        response_format:
+          type: string
+          enum: ['', text, table, json]
+          default: ''
+          description: |
+            Empty: a sentence, or a table when the question itself asks for
+            one. `text`: a sentence, even if the question asks for a table.
+            `table`: a Markdown table where the result has rows.
+            `json`: `answer` is empty and only `data` carries the result.
+        deadline_ms:
+          type: integer
+          description: Time limit for this request. It can shorten `server.request_timeout_ms`, never extend it. 0 or absent means the server limit.
+        explain:
+          type: boolean
+          default: false
+          description: Include `nodes` in the response.
+        stream:
+          type: boolean
+          default: false
+          description: Answer as server-sent events. Ignored by `/v1/plan`.
+        cache:
+          type: string
+          enum: ['', normal, bypass, refresh, only]
+          default: normal
+          description: |
+            `normal`: reuse stored results, compute and store what is missing.
+            `bypass`: neither read nor write the result store (operator).
+            `refresh`: do not read, compute everything, store the results (operator).
+            `only`: read only; fail with `409 CACHE_INCOMPLETE` if anything is missing.
+        ttl_s:
+          type: integer
+          minimum: 0
+          description: Lifetime in seconds for results this request stores. It can shorten `storage.default_ttl_s`, never extend it. 0 or absent means the default.
+
+    CacheInfo:
+      type: object
+      description: How the cacheable results of the request were satisfied.
+      required: [status, mode, eligible, reused, computed, joined]
+      properties:
+        status:
+          type: string
+          enum: [full, partial, miss, bypass]
+          description: |
+            `bypass`: nothing was eligible, or the mode was `bypass`, or the
+            store was down. `full`: every eligible result was reused.
+            `miss`: none was reused. `partial`: some were.
+        mode:
+          type: string
+          enum: [normal, bypass, refresh, only, plan]
+          description: The cache mode the request ran in; `plan` for `/v1/plan`.
+        eligible:
+          type: integer
+          description: Number of cacheable results in the plan.
+        reused:
+          type: integer
+          description: Results taken from the store (by exact key or as a verified similar candidate).
+        computed:
+          type: integer
+          description: Results this request computed itself.
+        joined:
+          type: integer
+          description: Results obtained by waiting for a computation of the same key already running in this process or on another server.
+        response_reused:
+          type: boolean
+          description: Present and true when the assembled answer of an identical earlier request was reused after every entry behind it was checked again.
+
+    Work:
+      type: object
+      description: What the request actually cost. All zero when the assembled answer was reused.
+      required: [planner_calls, leaf_executions, aggregate_ops, llm_calls, embedding_calls, replans]
+      properties:
+        planner_calls:
+          type: integer
+          description: Model calls made to plan the question (0 for the built-in rules and for memoized plans).
+        leaf_executions:
+          type: integer
+          description: Leaf computations run by this request.
+        aggregate_ops:
+          type: integer
+          description: Combinations (sum, difference, ranking, ...) produced for this request.
+        llm_calls:
+          type: integer
+          description: Model calls other than planning.
+        embedding_calls:
+          type: integer
+        replans:
+          type: integer
+          description: Times the answer was evaluated again because a source changed while it was being computed.
+
+    ModelCache:
+      type: object
+      description: Engine-side prompt prefix reuse as reported by the model engine for this request.
+      required: [status, cached_tokens]
+      properties:
+        status:
+          type: string
+          enum: [hit, miss, not_invoked, disabled, unsupported, unknown]
+          description: |
+            `unsupported`: no engine is configured. `disabled`:
+            `inference.prefix_cache` is `off`. `not_invoked`: an engine is
+            configured but this request made no model call. `hit` / `miss`:
+            the engine reported reused prompt tokens for every call and the
+            sum is positive / zero. `unknown`: at least one call came back
+            without a reused-token figure.
+        cached_tokens:
+          type: [integer, 'null']
+          description: Sum of reused prompt tokens; null unless the status is `hit` or `miss`. Null never means zero.
+        prompt_tokens:
+          type: integer
+          description: Sum of prompt tokens of the request's model calls; present when a call was made.
+
+    Rejection:
+      type: object
+      description: A similar candidate that was not reused, and why.
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          enum: [numbers_differ, negation_differs, aspect_differs, subject_differs, time_differs, direction_differs, wording_differs, candidate_gone, generation_changed, store_unavailable]
+          description: |
+            The first condition of the candidate's text that differs from the
+            request's (`numbers_differ` ... `wording_differs`, checked in this
+            order), or why the candidate entry itself could not be used.
+        similarity:
+          type: number
+        entry_id:
+          type: string
+
+    NodeReport:
+      type: object
+      description: What happened to one node of the plan.
+      required: [id, op, action]
+      properties:
+        id:
+          type: string
+        label:
+          type: string
+        op:
+          $ref: '#/components/schemas/Operation'
+        depends_on:
+          type: array
+          items:
+            type: string
+        action:
+          type: string
+          enum: [reuse, compute, join, aggregate, compute_or_reuse]
+          description: '`compute_or_reuse` appears only in `/v1/plan` responses.'
+        reason:
+          type: string
+          description: |
+            For `reuse`: `exact` or `semantic`. For `join`: `in_flight` (same
+            process) or `other_server`. For `compute`: why the lookup did not
+            serve it: `no_entry`, `generation_changed`, `bypass`, `refresh`,
+            `store_unavailable`, or `verification_mismatch` (a sampled
+            re-verification found that the reused value differs from a fresh
+            computation; the fresh value is used).
+        source:
+          type: string
+          description: '`<namespace>/<source name>/v<revision>` of the source the node read.'
+        entry_id:
+          type: string
+          description: Key of the stored entry that was reused.
+        similarity:
+          type: number
+          description: Similarity of the reused candidate (semantic reuse only).
+        stored:
+          type: boolean
+          description: For computed nodes, whether the result was stored. False for example in `bypass` mode, when the publish was refused, or when the entry exceeds `storage.max_entry_bytes`.
+        assumed:
+          type: array
+          description: Conditions the planner filled in, for example `count=1`.
+          items:
+            type: string
+        rejected:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rejection'
+
+    Operation:
+      type: string
+      description: A registered operation. Leaves - `service_cost`, `doc_evidence`, `llm_answer`. Aggregates - the rest.
+      enum: [service_cost, doc_evidence, llm_answer, sum, each, each_and_total, rank, higher_and_delta, subtract, threshold_discount, evidence_compare, synthesize]
+
+    Span:
+      type: object
+      description: The phrase of the folded question a condition was read from (byte offsets).
+      required: [start, end, text]
+      properties:
+        start:
+          type: integer
+        end:
+          type: integer
+        text:
+          type: string
+
+    PlanNode:
+      type: object
+      required: [id, op, args, deps]
+      properties:
+        id:
+          type: string
+        op:
+          $ref: '#/components/schemas/Operation'
+        args:
+          type: object
+          description: Arguments of the operation, for example `service`, `region`, `count`, `minutes` for `service_cost`.
+          additionalProperties: true
+        deps:
+          type: [array, 'null']
+          items:
+            type: string
+        label:
+          type: string
+        spans:
+          type: array
+          items:
+            $ref: '#/components/schemas/Span'
+        assumed:
+          type: array
+          items:
+            type: string
+
+    Plan:
+      type: object
+      description: The validated decomposition of a question (plan contract 1).
+      required: [plan_version, nodes, output]
+      properties:
+        plan_version:
+          type: integer
+          const: 1
+        nodes:
+          type: array
+          description: In dependency order.
+          items:
+            $ref: '#/components/schemas/PlanNode'
+        output:
+          type: string
+          description: Id of the node whose result is the answer.
+        format:
+          type: string
+          description: '`table` when the question asked for one.'
+        lang:
+          type: string
+          enum: [ko, en]
+        planner:
+          type: string
+          enum: [rules, model, single]
+          description: '`rules`: built-in rules. `model`: a validated model-written plan. `single`: one model call, no decomposition.'
+        notes:
+          type: array
+          items:
+            type: string
+
+    Response:
+      type: object
+      description: Body of a successful ask or plan.
+      required: [request_id, trace_id, answer, cache, work, model_cache, elapsed_ms]
+      properties:
+        request_id:
+          type: string
+        trace_id:
+          type: string
+          description: Equal to `request_id` in this version.
+        answer:
+          type: string
+          description: 'The rendered answer. Empty for `/v1/plan` and for `response_format: json`.'
+        data:
+          type: object
+          description: |
+            The result as structured values. Keys depend on the output
+            operation: `amount`, `label` (one price); `total`, `items`
+            (sum, each and total); `items` (each); `ranking`, `order` (rank);
+            `difference`, `higher`, `lower`, `equal` (comparison);
+            `difference`, `minuend`, `subtrahend` (subtraction); `total`,
+            `total_before`, `discount_applied`, `threshold`, `rate_pct`,
+            `items` (discounted total); `documents`, `topic` (evidence);
+            `text` (model answer). `currency` accompanies amounts. Amounts are
+            integers in the smallest currency unit.
+          additionalProperties: true
+        cache:
+          $ref: '#/components/schemas/CacheInfo'
+        work:
+          $ref: '#/components/schemas/Work'
+        model_cache:
+          $ref: '#/components/schemas/ModelCache'
+        nodes:
+          type: array
+          description: 'Present with `explain: true` and in `/v1/plan` responses.'
+          items:
+            $ref: '#/components/schemas/NodeReport'
+        plan:
+          description: '`/v1/plan` only.'
+          $ref: '#/components/schemas/Plan'
+        sources:
+          type: array
+          description: Ids of the sources the plan reads. `/v1/plan` only.
+          items:
+            type: string
+        notes:
+          type: array
+          description: Remarks, for example that a model-written plan was discarded.
+          items:
+            type: string
+        degraded:
+          type: array
+          description: Dependencies that were unavailable for this request (`store`, `embedding`).
+          items:
+            type: string
+        elapsed_ms:
+          type: number
+
+    Error:
+      type: object
+      required: [code, message, retryable]
+      properties:
+        code:
+          type: string
+          enum:
+            - MISSING_QUERY
+            - BAD_CACHE_MODE
+            - BAD_RESPONSE_FORMAT
+            - BAD_NAMESPACE
+            - BAD_CONVERSATION_ID
+            - BAD_CONTEXT_REF
+            - BAD_TTL
+            - BAD_JSON
+            - EMPTY_BODY
+            - BAD_WINDOW
+            - BAD_SOURCE
+            - MISSING_SOURCE
+            - UNAUTHENTICATED
+            - FORBIDDEN
+            - NAMESPACE_FORBIDDEN
+            - CACHE_MODE_FORBIDDEN
+            - CREDENTIAL_REVOKED
+            - NOT_FOUND
+            - PLAN_NOT_FOUND
+            - NO_SUCH_ROUTE
+            - METRICS_DISABLED
+            - CANCELLED
+            - CACHE_INCOMPLETE
+            - VERSION_CONFLICT
+            - PLAN_STALE
+            - QUERY_TOO_LARGE
+            - REQUEST_TOO_LARGE
+            - NEEDS_CLARIFICATION
+            - UNSUPPORTED_QUERY
+            - PLAN_REJECTED
+            - NO_PRICE
+            - NO_DOCUMENT
+            - BAD_QUANTITY
+            - AMOUNT_OVERFLOW
+            - CANNOT_COMBINE
+            - CONFIG_INVALID
+            - RATE_LIMITED
+            - TENANT_BUSY
+            - SERVER_BUSY
+            - NAMESPACE_LIMIT
+            - VERIFICATION_FAILED
+            - COMPUTE_FAILED
+            - NO_EXECUTOR
+            - ENCODING_FAILED
+            - STREAMING_UNSUPPORTED
+            - INTERNAL
+            - STORE_UNAVAILABLE
+            - ENGINE_UNAVAILABLE
+            - LEADER_TIMEOUT
+            - SHUTTING_DOWN
+            - INDEX_REBUILD_FAILED
+            - DEADLINE_EXCEEDED
+        message:
+          type: string
+        request_id:
+          type: string
+        trace_id:
+          type: string
+        retryable:
+          type: boolean
+        hint:
+          type: string
+          description: A clarification reason code with `NEEDS_CLARIFICATION`; otherwise advice in plain words.
+        missing_fields:
+          type: array
+          description: The conditions that are missing or ambiguous.
+          items:
+            type: string
+        question:
+          type: string
+          description: The one question to put back to the user, in the language of the request.
+
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          $ref: '#/components/schemas/Error'
+
+    Trace:
+      type: object
+      description: Sanitized record of one request.
+      required: [request_id, trace_id, time, interface, query_sha256, planner, status, cache, work, model_cache, nodes, elapsed_ms]
+      properties:
+        request_id:
+          type: string
+        trace_id:
+          type: string
+        time:
+          type: string
+          format: date-time
+        interface:
+          type: string
+          description: '`http` or `resp`.'
+        query:
+          type: string
+          description: The question text. Present only when `observability.log_raw_queries` is on.
+        query_sha256:
+          type: string
+          description: First 16 hexadecimal characters of the SHA-256 of the folded question.
+        planner:
+          type: string
+          description: '`rules`, `model` or `single`; empty when planning did not complete.'
+        status:
+          type: string
+          enum: [full, partial, miss, bypass, error]
+        error:
+          type: string
+          description: Error code, for failed requests.
+        cache:
+          $ref: '#/components/schemas/CacheInfo'
+        work:
+          $ref: '#/components/schemas/Work'
+        model_cache:
+          $ref: '#/components/schemas/ModelCache'
+        nodes:
+          type: [array, 'null']
+          description: Null when the request failed before any node was examined.
+          items:
+            $ref: '#/components/schemas/NodeReport'
+        stages_us:
+          type: object
+          description: Microseconds spent per stage (`plan`, `view`, `lookup`, `semantic`, `compute`, `assemble`). Recorded for requests that may block; absent for lookups answered from the in-process store.
+          additionalProperties:
+            type: integer
+        elapsed_ms:
+          type: number
+
+    SourceRef:
+      type: object
+      required: [id, rev]
+      properties:
+        id:
+          type: string
+        rev:
+          type: integer
+
+    DepRef:
+      type: object
+      required: [key, digest]
+      properties:
+        key:
+          type: string
+          description: Entry key of the result this one was built from.
+        digest:
+          type: string
+          description: Content digest of that result at the time.
+
+    Quote:
+      type: object
+      required: [doc, rev, index, text]
+      properties:
+        doc:
+          type: string
+        rev:
+          type: integer
+        index:
+          type: integer
+          description: Position of the passage in the document; -1 when it could not be located.
+        text:
+          type: string
+
+    Value:
+      type: object
+      description: Structured result of one node.
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [money, evidence, text, list, comparison]
+        label:
+          type: string
+        amount:
+          type: integer
+        currency:
+          type: string
+        text:
+          type: string
+        quotes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Quote'
+        fields:
+          type: object
+          additionalProperties: true
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Value'
+
+    EntryInfo:
+      type: object
+      description: Metadata of a stored result.
+      required: [entry_id, namespace, op, op_version, state, created, expires, ttl_ms, generation, current, size_bytes, compute_cost_us, hits_this_process, schema, policy]
+      properties:
+        entry_id:
+          type: string
+        namespace:
+          type: string
+        op:
+          $ref: '#/components/schemas/Operation'
+        op_version:
+          type: integer
+        label:
+          type: string
+        args:
+          type: object
+          additionalProperties: true
+        sources:
+          type: array
+          description: The source revisions the result was computed from.
+          items:
+            $ref: '#/components/schemas/SourceRef'
+        depends_on:
+          type: array
+          description: Entries this result was built from.
+          items:
+            $ref: '#/components/schemas/DepRef'
+        used_by:
+          type: array
+          description: Keys of entries built from this one.
+          items:
+            type: string
+        state:
+          type: string
+          description: '`ready`.'
+        created:
+          type: string
+          format: date-time
+        expires:
+          type: string
+          format: date-time
+          description: Absolute deadline. Reading the entry does not move it.
+        ttl_ms:
+          type: integer
+          description: Milliseconds left until `expires`.
+        generation:
+          type: integer
+          description: Namespace generation the entry belongs to.
+        current:
+          type: boolean
+        stale_reason:
+          type: string
+          description: '`generation_changed` or `source_changed:<source id>`.'
+        size_bytes:
+          type: integer
+        compute_cost_us:
+          type: integer
+          description: Time the computation took, in microseconds.
+        hits_this_process:
+          type: integer
+          description: Reuses counted by the answering process since it loaded the entry.
+        schema:
+          type: integer
+          description: Data schema version.
+        policy:
+          type: integer
+          description: Verification policy version.
+        model_revision:
+          type: string
+          description: For model-bound results, the model build they belong to.
+        value:
+          description: Operators and admins only.
+          $ref: '#/components/schemas/Value'
+
+    InvalidationPlan:
+      type: object
+      required: [plan_id, namespace, source, source_revision, generation, affected_entries, affected_truncated, expires, created_by, scope_wide]
+      properties:
+        plan_id:
+          type: string
+        namespace:
+          type: string
+        source:
+          type: string
+        source_revision:
+          type: integer
+          description: Revision of the source the plan was computed against; 0 for `*`.
+        generation:
+          type: integer
+          description: Namespace generation the plan was computed against.
+        affected_entries:
+          type: integer
+        affected_truncated:
+          type: boolean
+        sample_entries:
+          type: array
+          description: Up to five affected entry ids (single-source plans).
+          items:
+            type: string
+        expires:
+          type: string
+          format: date-time
+        created_by:
+          type: string
+          description: Id of the credential that previewed.
+        scope_wide:
+          type: string
+          enum: ['yes', 'no']
+
+    SourceRow:
+      type: object
+      required: [id, rev, data]
+      properties:
+        id:
+          type: string
+        rev:
+          type: integer
+        data:
+          oneOf:
+            - $ref: '#/components/schemas/PricePayload'
+            - $ref: '#/components/schemas/DocPayload'
+
+    PricePayload:
+      type: object
+      description: Payload of a `price/<region>/<service>` row.
+      required: [unit_price, currency]
+      properties:
+        unit_price:
+          type: integer
+          minimum: 0
+          description: Price of one instance-hour in the smallest currency unit.
+        currency:
+          type: string
+          description: Three upper-case letters, for example `KRW`. Results in another form are discarded by validation.
+        billing_minutes:
+          type: integer
+          description: Billing granularity; durations are rounded up to a multiple of it. Values below 1 mean 1.
+
+    DocPayload:
+      type: object
+      description: Payload of a `doc/<id>` row.
+      required: [text]
+      properties:
+        title:
+          type: string
+        text:
+          type: string
+          description: Must not be empty.
+
+    Summary:
+      type: object
+      description: A span of traffic. Ratios and percentiles with nothing to compute from are null, not zero.
+      required: [window_s, requests, errors, error_rate, requests_per_second, eligible_nodes, reused_nodes, computed_nodes, joined_nodes, node_reuse_rate, p50_ms, p95_ms, p99_ms, mean_ms]
+      properties:
+        window_s:
+          type: integer
+          description: Length of the window in seconds; 0 for "since start".
+        requests:
+          type: integer
+        errors:
+          type: integer
+          description: Requests that failed with a 5xx status.
+        error_rate:
+          type: [number, 'null']
+        requests_per_second:
+          type: number
+          description: 0 for "since start".
+        eligible_nodes:
+          type: integer
+        reused_nodes:
+          type: integer
+        computed_nodes:
+          type: integer
+        joined_nodes:
+          type: integer
+        node_reuse_rate:
+          type: [number, 'null']
+        p50_ms:
+          type: [number, 'null']
+        p95_ms:
+          type: [number, 'null']
+        p99_ms:
+          type: [number, 'null']
+        mean_ms:
+          type: [number, 'null']
+
+    Stats:
+      type: object
+      required: [namespace]
+      properties:
+        namespace:
+          type: object
+          required: [namespace, window, since_start, executions, index_vectors]
+          properties:
+            namespace:
+              type: string
+            window:
+              $ref: '#/components/schemas/Summary'
+            since_start:
+              $ref: '#/components/schemas/Summary'
+            executions:
+              type: object
+              description: 'Leaf executions by `<operation>/<label>`, counted by this process.'
+              additionalProperties:
+                type: integer
+            index_vectors:
+              type: integer
+            stored_bytes:
+              type: integer
+              description: Absent when the store could not be asked.
+            stored_entries:
+              type: integer
+            budget_bytes:
+              type: integer
+              description: '`storage.max_namespace_bytes`.'
+        server:
+          type: object
+          description: Whole process. Operators and admins only.
+          properties:
+            window:
+              $ref: '#/components/schemas/Summary'
+            since_start:
+              $ref: '#/components/schemas/Summary'
+            in_flight:
+              type: integer
+            queued:
+              type: integer
+            computations_in_progress:
+              type: integer
+            namespaces:
+              type: integer
+            uptime_s:
+              type: integer
+            degraded:
+              type: object
+              additionalProperties:
+                type: string
+            removed:
+              type: object
+              description: 'Entries removed by cause label, for example `cause="expired"`.'
+              additionalProperties:
+                type: integer
+            publish_refused:
+              type: object
+              additionalProperties:
+                type: integer
+            reuse_rejected:
+              type: object
+              additionalProperties:
+                type: integer
+            store_errors:
+              type: object
+              additionalProperties:
+                type: integer
+            model_cached_tokens:
+              type: integer
+            model_prompt_tokens:
+              type: integer
+            local_tier_bytes:
+              type: integer
+              description: Present with a shared store and a local tier.
+            heap_bytes:
+              type: integer
+            goroutines:
+              type: integer
+
+    SlowEntry:
+      type: object
+      required: [time, request_id, duration_ms, status, nodes, computed]
+      properties:
+        time:
+          type: string
+          format: date-time
+        request_id:
+          type: string
+        duration_ms:
+          type: number
+        status:
+          type: string
+          enum: [full, partial, miss, bypass, error]
+        planner:
+          type: string
+        nodes:
+          type: integer
+        computed:
+          type: integer
+        slowest_stage:
+          type: string
+
+    Info:
+      type: object
+      required: [name, version, mode, status, draining, storage, semantic, inference, features, limits, catalog, principal]
+      properties:
+        name:
+          type: string
+          const: SpliceCache
+        version:
+          $ref: '#/components/schemas/VersionInfo'
+        mode:
+          type: string
+          enum: [demo, standard, full]
+        status:
+          type: string
+          enum: [ok, degraded]
+        draining:
+          type: boolean
+        storage:
+          type: object
+          properties:
+            backend:
+              type: string
+              enum: [memory, remote]
+              description: '`memory`: in-process, nothing persisted. `remote`: the remote store.'
+            persistent:
+              type: boolean
+            status:
+              type: string
+              enum: [ok, degraded]
+            read_consistency:
+              type: string
+              enum: [strict, bounded]
+            default_ttl_s:
+              type: integer
+            max_entry_bytes:
+              type: integer
+            max_namespace_bytes:
+              type: integer
+        semantic:
+          type: object
+          required: [enabled]
+          properties:
+            enabled:
+              type: boolean
+            embedder:
+              type: string
+              enum: [builtin, http]
+            model:
+              type: string
+            status:
+              type: string
+              enum: [ok, degraded]
+            min_similarity:
+              type: number
+            top_k:
+              type: integer
+            condition_check:
+              type: boolean
+        inference:
+          type: object
+          required: [configured, prefix_reuse]
+          properties:
+            configured:
+              type: boolean
+            engine:
+              type: string
+            model:
+              type: string
+            model_revision:
+              type: string
+            status:
+              type: string
+              enum: [ok, degraded]
+            isolate_by_scope:
+              type: boolean
+            prefix_reuse:
+              type: string
+              enum: [unsupported, disabled, unverified, verified, failed]
+              description: '`verified` only after the doctor observed prefix reuse on the live engine.'
+        features:
+          type: object
+          description: 'State of features `F01_decomposition` to `F10_model_prefix_reuse`: `ready`, `degraded`, `unavailable`, and for F10 also `unverified`, `failed`, `disabled`.'
+          additionalProperties:
+            type: string
+        limits:
+          type: object
+          additionalProperties:
+            type: integer
+        catalog:
+          type: object
+          additionalProperties:
+            type: integer
+        principal:
+          type: object
+          required: [role, default_namespace]
+          properties:
+            role:
+              type: string
+              enum: [reader, operator, admin]
+            default_namespace:
+              type: string
+        degraded:
+          type: object
+          description: Operators and admins only.
+          additionalProperties:
+            type: string
+        resources:
+          type: object
+          description: Operators and admins only.
+          additionalProperties: true
+
+    VersionInfo:
+      type: object
+      required: [release, commit, build_date, go, os, arch, api, data_schema, config_schema, plan_contract, policy, index_layout]
+      properties:
+        release:
+          type: string
+        commit:
+          type: string
+        build_date:
+          type: string
+        go:
+          type: string
+        os:
+          type: string
+        arch:
+          type: string
+        api:
+          type: string
+          const: v1
+        data_schema:
+          type: integer
+        config_schema:
+          type: integer
+        plan_contract:
+          type: integer
+        policy:
+          type: integer
+        index_layout:
+          type: integer
+
+    ProbeStep:
+      type: object
+      description: One request of the prefix-reuse probe.
+      required: [name, salt, cached_tokens, prompt_tokens, engine_counter_delta, answer_ok, latency_ms]
+      properties:
+        name:
+          type: string
+          enum: [first use, same boundary, other boundary]
+        salt:
+          type: string
+        cached_tokens:
+          type: [integer, 'null']
+        prompt_tokens:
+          type: integer
+        engine_counter_delta:
+          type: [number, 'null']
+        answer_ok:
+          type: boolean
+        latency_ms:
+          type: integer
+
+    DoctorCheck:
+      type: object
+      required: [name, status, required]
+      properties:
+        name:
+          type: string
+        status:
+          type: string
+          enum: [PASS, FAIL, WARN, SKIP, UNKNOWN]
+        detail:
+          type: string
+        fix:
+          type: string
+        required:
+          type: boolean
+        evidence:
+          description: For `model prefix reuse`, the probe steps.
+          type: array
+          items:
+            $ref: '#/components/schemas/ProbeStep'
+
+    DoctorResult:
+      type: object
+      required: [ok, strict, mode, summary, checks, diagnostic_scope, version]
+      properties:
+        ok:
+          type: boolean
+        strict:
+          type: boolean
+        mode:
+          type: string
+          enum: [demo, standard, full]
+        summary:
+          type: object
+          description: Number of checks per status.
+          additionalProperties:
+            type: integer
+        checks:
+          type: array
+          items:
+            $ref: '#/components/schemas/DoctorCheck'
+        diagnostic_scope:
+          type: string
+          description: The throwaway scope the store checks wrote to.
+        version:
+          type: string
+          description: Release version.
+
+    ConfigProblem:
+      type: object
+      required: [key, message]
+      properties:
+        key:
+          type: string
+        message:
+          type: string
+        fix:
+          type: string
+        warning:
+          type: boolean

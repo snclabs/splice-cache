@@ -1,0 +1,58 @@
+# Built-in demonstration catalog. Every figure here is fictional: it exists so
+# the demo can be checked by hand, and has nothing to do with any real tariff.
+version: 1
+lexicon_version: 1
+currency: KRW
+
+regions:
+  - id: seoul
+    name: Seoul
+    name_ko: 서울
+    aliases: [서울, seoul, 서울리전, 서울 리전]
+  - id: tokyo
+    name: Tokyo
+    name_ko: 도쿄
+    aliases: [도쿄, tokyo, 동경, 도쿄리전, 도쿄 리전]
+
+services:
+  - id: alpha
+    name: Alpha
+    name_ko: 알파
+    aliases: [alpha, 알파]
+  - id: beta
+    name: Beta
+    name_ko: 베타
+    aliases: [beta, 베타]
+  - id: gamma
+    name: Gamma
+    name_ko: 감마
+    aliases: [gamma, 감마]
+
+# unit_price is per instance-hour, billed pro rata per billing_minutes.
+prices:
+  - {region: seoul, service: alpha, unit_price: 100, billing_minutes: 1}
+  - {region: seoul, service: beta, unit_price: 200, billing_minutes: 1}
+  - {region: seoul, service: gamma, unit_price: 300, billing_minutes: 1}
+  - {region: tokyo, service: alpha, unit_price: 130, billing_minutes: 1}
+  - {region: tokyo, service: beta, unit_price: 240, billing_minutes: 1}
+  - {region: tokyo, service: gamma, unit_price: 350, billing_minutes: 1}
+
+documents:
+  - id: ops-note-1
+    title: 운영 노트 1
+    aliases: [운영 노트 1, 운영노트 1, 운영노트1]
+    text: |
+      지난주 화요일 저녁 주문 서비스의 응답이 느려졌다.
+      원인은 Alpha 연결 풀의 최대 연결 수가 50으로 설정되어 연결 대기가 길어진 것이다.
+      연결 대기 시간의 p95는 평소 3ms에서 420ms까지 올라갔다.
+      영향으로 주문 완료율이 18분 동안 7% 낮아졌다.
+      조치로 최대 연결 수를 200으로 올리고 대기 시간 경보를 추가했다.
+  - id: ops-note-2
+    title: 운영 노트 2
+    aliases: [운영 노트 2, 운영노트 2, 운영노트2]
+    text: |
+      이번 달 초 검색 색인 작업이 지연되었다.
+      원인은 Beta 소비자 그룹의 재조정이 반복되어 메시지 처리가 멈춘 것이다.
+      재조정은 세션 제한 시간이 10초로 짧게 설정된 탓에 발생했다.
+      영향으로 검색 결과에 새 상품이 최대 40분 늦게 나타났다.
+      조치로 세션 제한 시간을 45초로 늘리고 소비 지연 경보를 추가했다.

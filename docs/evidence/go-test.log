@@ -1,0 +1,118 @@
+--- PASS: TestT02SameAnswerOnEveryInterface (0.01s)
+--- PASS: TestHTTPErrorsAreStructured (0.54s)
+--- PASS: TestT15StreamingReloadAndShutdown (0.01s)
+--- PASS: TestPortConflictIsExplained (0.00s)
+    api_test.go:411: EVIDENCE scenario H request bodies: 500 cases, 0 failures
+--- PASS: TestScenarioRequestBodies (0.61s)
+PASS
+ok  	github.com/snclabs/splice-cache/internal/api	1.175s
+--- PASS: TestEncodingSeparatesWhatMustDiffer (0.00s)
+--- PASS: TestEncodingIgnoresWhatMustNotMatter (0.00s)
+--- PASS: TestFold (0.00s)
+--- PASS: TestFinalConsonant (0.00s)
+--- PASS: TestMACDependsOnSecretAndValue (0.00s)
+PASS
+ok  	github.com/snclabs/splice-cache/internal/canon	0.002s
+--- PASS: TestDefaultsAreDemo (0.00s)
+--- PASS: TestPrecedence (0.00s)
+--- PASS: TestForeignVariablesAreIgnored (0.00s)
+--- PASS: TestEverythingWrongIsReportedAtOnce (0.00s)
+--- PASS: TestModeRules (0.00s)
+--- PASS: TestSizes (0.00s)
+--- PASS: TestReloadAppliesOnlyReloadableSettings (0.00s)
+--- PASS: TestSecretFiles (0.00s)
+--- PASS: TestSemanticPolicyFile (0.00s)
+    config_test.go:286: EVIDENCE scenario J configurations: 500 cases (32 loaded, 468 refused with findings), 0 failures
+--- PASS: TestScenarioMutatedConfigurations (0.01s)
+PASS
+ok  	github.com/snclabs/splice-cache/internal/config	0.014s
+--- PASS: TestT05ConditionVariants (0.00s)
+--- PASS: TestFollowUpInheritsConfirmedConditionsOnly (0.00s)
+--- PASS: TestT07CoupledDiscountAndRowLevelInvalidation (0.00s)
+--- PASS: TestT08LateResultIsNotPublished (0.00s)
+--- PASS: TestInvalidationPreviewThenApply (0.00s)
+--- PASS: TestT10ConcurrentRequestsComputeOnce (0.03s)
+--- PASS: TestT11Isolation (0.00s)
+--- PASS: TestCacheModes (0.00s)
+--- PASS: TestExpiryIsAbsolute (0.00s)
+--- PASS: TestT14CapacityLimits (0.00s)
+--- PASS: TestT15CancellationStoresNothing (0.06s)
+--- PASS: TestPlanOnlyComputesAndStoresNothing (0.00s)
+--- PASS: TestLimitsAndValidation (0.00s)
+--- PASS: TestT04EvidencePerDocument (0.00s)
+--- PASS: TestT06SemanticCandidatesAreVerified (0.00s)
+--- PASS: TestT13ModelBoundResultsAndTokenAccounting (0.00s)
+--- PASS: TestUnverifiableEvidenceIsNeverStored (0.00s)
+--- PASS: TestModelPlanIsValidatedAgainstTheQuestion (0.00s)
+--- PASS: TestDoctorReportsWhatItObserved (0.00s)
+--- PASS: TestLocalFastPathMatchesFullPath (0.00s)
+--- PASS: TestSampledVerificationCatchesAWrongStoredResult (0.00s)
+--- PASS: TestSimilarWordingWithAnotherSubjectIsNotReused (0.00s)
+--- PASS: TestJoinerSurvivesACancelledLeader (0.02s)
+--- PASS: TestSamplingRateHoldsAcrossBothPaths (0.00s)
+--- PASS: TestT09RestartKeepsValidEntries (2.65s)
+    remote_test.go:185: EVIDENCE crash loss: 0 of 30 entries written more than 1.5 s before the kill were lost; 0 of 30 written in the last moments were lost
+--- PASS: TestT09CrashLossIsReported (1.61s)
+--- PASS: TestT10TwoServersComputeOnce (0.27s)
+    remote_test.go:247: EVIDENCE takeover after owner failure: 475ms (lease 400 ms)
+--- PASS: TestT10OwnerFailureIsTakenOver (0.51s)
+--- PASS: TestRemoteStoreSharedAcrossServers (0.04s)
+--- PASS: TestStoreOutageIsDegradedNotWrong (0.15s)
+    remote_test.go:345: EVIDENCE restore time (copy + replay of a small data set): 35ms
+--- PASS: TestT14RestoreDoesNotResurrectInvalidatedEntries (1.67s)
+--- PASS: TestLeaseIsRenewedDuringALongComputation (0.94s)
+--- PASS: TestRemoteStoreMakesRoomWithinItsBudget (0.05s)
+    scenarios_test.go:489: EVIDENCE scenario I remote sequences: 500 cases, 0 failures
+--- PASS: TestScenarioSequencesOnRemoteStore (0.28s)
+--- PASS: TestT03PartialReuseAcrossRequests (0.00s)
+--- PASS: TestAssembledAnswerIsReusedOnlyWhileItsEntriesStand (0.00s)
+    scenarios_test.go:489: EVIDENCE scenario A answers: 3000 cases, 0 failures
+--- PASS: TestScenarioAnswersMatchTheOracle (0.26s)
+    scenarios_test.go:489: EVIDENCE scenario B clarifications: 1000 cases, 0 failures
+--- PASS: TestScenarioClarificationsStoreNothing (0.01s)
+    scenarios_test.go:489: EVIDENCE scenario C sequences: 2000 cases, 0 failures
+--- PASS: TestScenarioSequencesStayCorrect (0.10s)
+    scenarios_test.go:489: EVIDENCE scenario D concurrency: 1000 cases, 0 failures
+--- PASS: TestScenarioConcurrencyComputesEachResultOnce (0.04s)
+    scenarios_test.go:489: EVIDENCE scenario E isolation: 500 cases, 0 failures
+--- PASS: TestScenarioTenantsStayIsolated (0.03s)
+--- PASS: TestScenarioHarnessCatchesWrongAnswers (0.09s)
+PASS
+ok  	github.com/snclabs/splice-cache/internal/core	8.847s
+--- PASS: TestScenarioPlans (0.00s)
+--- PASS: TestClarifications (0.00s)
+--- PASS: TestSingleEntityTotalIsNotShared (0.00s)
+--- PASS: TestFollowUps (0.00s)
+--- PASS: TestOutsideTheRules (0.00s)
+--- PASS: TestDocPlan (0.00s)
+PASS
+ok  	github.com/snclabs/splice-cache/internal/planner	0.003s
+    fuzz_test.go:92: EVIDENCE scenario G wire inputs: 1000 cases, 0 failures
+--- PASS: TestScenarioWireInputs (0.01s)
+--- PASS: TestCommandRoundTrip (0.00s)
+--- PASS: TestParseCommandWaitsForACompleteCommand (0.00s)
+--- PASS: TestInlineCommands (0.00s)
+--- PASS: TestLimitsAndMalformedInput (0.00s)
+--- PASS: TestReadValue (0.00s)
+PASS
+ok  	github.com/snclabs/splice-cache/internal/resp	0.007s
+--- PASS: TestInitProducesAValidDeployment (0.00s)
+--- PASS: TestInitKeepsExistingFiles (0.00s)
+--- PASS: TestCheckCompose (0.00s)
+--- PASS: TestCheckFullProfileNeedsAnEngineImageAndModels (0.00s)
+--- PASS: TestHostLayoutAndLocalCheck (0.00s)
+--- PASS: TestTokenCommand (0.00s)
+--- PASS: TestInterpolate (0.00s)
+PASS
+ok  	github.com/snclabs/splice-cache/internal/scaffold	0.009s
+--- PASS: TestStoreContract (1.09s)
+    --- PASS: TestStoreContract/memory (0.54s)
+    --- PASS: TestStoreContract/remote (0.55s)
+PASS
+ok  	github.com/snclabs/splice-cache/internal/store	1.099s
+--- PASS: TestParse (0.00s)
+--- PASS: TestParseRejectsWhatItDoesNotSupport (0.00s)
+--- PASS: TestEmptyDocument (0.00s)
+--- PASS: TestOnlyOneDocument (0.00s)
+PASS
+ok  	github.com/snclabs/splice-cache/internal/yamlite	0.003s

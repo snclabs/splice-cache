@@ -1,0 +1,130 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy -}}
+{{- $server := .Values.config.server | default dict -}}
+{{- $resp := .Values.config.resp | default dict -}}
+{{- $apiPort := $server.port | default 7410 | int -}}
+{{- $adminPort := $server.admin_port | default 7412 | int -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "splicecache.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "splicecache.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "splicecache.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    {{- if $np.egress.enabled }}
+    - Egress
+    {{- end }}
+  {{- if or $np.ingress.apiFrom $np.ingress.diagnosticsFrom .Values.tests.enabled }}
+  ingress:
+    {{- with $np.ingress.apiFrom }}
+    # API clients.
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ $apiPort }}
+        {{- if $resp.enabled }}
+        - protocol: TCP
+          port: {{ $resp.port | default 7411 | int }}
+        {{- end }}
+    {{- end }}
+    {{- if or $np.ingress.diagnosticsFrom .Values.tests.enabled }}
+    # Diagnostics: metrics scrapers and the chart's test pod.
+    - from:
+        {{- with $np.ingress.diagnosticsFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if .Values.tests.enabled }}
+        - podSelector:
+            matchLabels:
+              {{- include "splicecache.test.selectorLabels" . | nindent 14 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $adminPort }}
+    {{- end }}
+  {{- else }}
+  ingress: []
+  {{- end }}
+  {{- if $np.egress.enabled }}
+  egress:
+    {{- if or $np.egress.dns.to $np.egress.dns.ports }}
+    # DNS.
+    - {{- with $np.egress.dns.to }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      ports:
+        {{- range ($np.egress.dns.ports | default (list 53)) }}
+        - protocol: UDP
+          port: {{ . }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+    {{- if .Values.store.enabled }}
+    # The bundled store server.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "splicecache.store.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 6379
+    {{- end }}
+    {{- range $what := list "externalStore" "inference" "embeddings" }}
+    {{- $rule := index $np.egress $what | default dict }}
+    {{- if or $rule.to $rule.ports }}
+    # {{ $what }}
+    - {{- with $rule.to }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $rule.ports }}
+      ports:
+        {{- range . }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+    {{- end }}
+    {{- with $np.egress.extraRules }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+{{- if .Values.store.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "splicecache.store.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "splicecache.store.labels" . | nindent 4 }}
+spec:
+  # The store server accepts connections from the SpliceCache pods only and
+  # opens none.
+  podSelector:
+    matchLabels:
+      {{- include "splicecache.store.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "splicecache.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 6379
+  egress: []
+{{- end }}
+{{- end }}

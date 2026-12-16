@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: splicecache
+spec:
+  template:
+    spec:
+      containers:
+        - name: splicecache
+          env:
+            # Lets "kubectl exec deploy/splicecache -- splicecache-cli doctor"
+            # authenticate. The file exists in demo mode only.
+            - name: SPLICECACHE_TOKEN_FILE
+              value: /run/splicecache/local-7410.json
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
