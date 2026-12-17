@@ -116,7 +116,7 @@ jobs:
           (cd dist/release && sha256sum -c SHA256SUMS)
           python3 -c 'import json, sys; json.load(open(sys.argv[1]))' dist/release/splicecache-*.spdx.json
           cat dist/release/BUILD-INFO.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: packages
           path: dist/release/
