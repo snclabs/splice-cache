@@ -84,7 +84,8 @@ flowchart LR
 ```
 
 Dashed arrows are optional connections: in demo mode the store is in-process
-and the embedder is built in.
+and the embedder is built in. A drawn overview is in
+[`images/architecture.svg`](images/architecture.svg).
 
 ### Packages
 
@@ -98,9 +99,10 @@ and the embedder is built in.
 | `internal/graph` | The closed registry of operations, the plan and value types, and plan normalization: registry and limit checks, argument coercion, cycle detection, merging of identical nodes, dependency ordering. |
 | `internal/cache` | Scope id and entry key derivation, suppression of duplicate computations inside one process (`Flights`), and the bounded local tier in front of a shared store (`Tier`). |
 | `internal/canon` | The canonical encoding every key is hashed from, text folding, SHA-256 and HMAC helpers. |
-| `internal/store` | The persistence contract (`store.go`) and its two implementations: in-process (`memory.go`) and the remote store (`remote.go`, with its own pooled RESP2 client in `remoteconn.go`). |
+| `internal/store` | The persistence contract (`store.go`), including leases and the shared tenant limits, and its two implementations: in-process (`memory.go`) and the remote store (`remote.go`, with its own pooled RESP2 client in `remoteconn.go`, which works against one store server or a store cluster). |
+| `internal/storetest` | Test helper that starts real store servers, including a three-node cluster, for the tests that need them. |
 | `internal/semantic` | Embedders (built-in lexical, HTTP service) and the in-process candidate index, partitioned by scope and exact-match binding. |
-| `internal/verify` | The condition signature of a text and the comparison that decides whether a similar candidate may be reused. |
+| `internal/verify` | The condition signature of a text, the comparison that decides whether a similar candidate may be reused, and the declared synonyms texts are rewritten with. |
 | `internal/compose` | Aggregate functions (sum, each, ranking, difference, discount, evidence comparison) and rendering of the answer as text, table or data. |
 | `internal/engine` | The contract with a model engine, an adapter for engines that speak the chat-completions wire format, the isolation salt, and the prefix-reuse probe. |
 | `internal/source` | Versioned sources (price rows, documents), the catalog file format and the built-in demonstration catalog. |
@@ -176,7 +178,9 @@ flowchart TD
    derived (section 5) and the per-process scope state is found or created
    (bounded by `resources.max_namespaces`).
 3. **Rate limit.** If `limits.tenant_rate_per_s` is set, a token bucket of the
-   scope decides (`RATE_LIMITED`).
+   scope decides (`RATE_LIMITED`). The bucket is kept in the store and shared
+   by every server, or in the process, depending on `limits.enforcement`
+   (section 12).
 4. **Deadline.** `server.request_timeout_ms`, shortened by `deadline_ms`.
 5. **Plan.** A question without `conversation_id` and `context_ref` is looked
    up in the scope's plan memo by its exact text; a hit costs no planning.
@@ -201,7 +205,11 @@ flowchart TD
 2. **Leaf keys.** The key of every cacheable leaf is derived from the plan and
    the revisions just read (section 5). Keys of a memoized plan are kept per
    set of revisions, model revision and prompt revision, so they are derived
-   once per change, not once per request.
+   once per change, not once per request. If an engine is configured but the
+   model build cannot be identified (its model listing cannot be read and no
+   earlier answer is known), model-bound nodes get no key: they are not
+   eligible, not looked up and not stored, the response carries a note saying
+   so, and `cache: only` fails with `CACHE_INCOMPLETE`.
 3. **Assembled-answer shortcut.** If an identical earlier request left its
    assembled answer (section 9), each entry behind it is looked up again. If
    every lookup returns the very same entry object and its generation is the
@@ -211,7 +219,8 @@ flowchart TD
    generation is not used (`generation_changed`).
 5. **Similar candidates** (normal cache mode, `semantic.enabled`). For leaves
    that missed and whose operation is eligible (`doc_evidence`,
-   `llm_answer`), the texts are embedded in one call
+   `llm_answer`), the texts are first rewritten with the declared synonyms,
+   if any, then embedded in one call,
    and the candidate index is searched inside the partition of the scope and
    exact-match binding. A candidate is reused only if its condition signature
    equals the request's (`semantic.require_condition_check`, on by default),
@@ -229,12 +238,17 @@ flowchart TD
      is joined instead of repeated. If the request leading it is cancelled or
      runs out of time, a joiner whose own deadline still holds computes the
      result itself; any other failure of the leader is reported to each
-     joiner as its own error;
+     joiner as its own error. With the in-process store the key is looked up
+     once more before computing, in case a concurrent request just stored it
+     (`just_stored`);
    - with a shared store, ownership of the computation is taken with a lease
-     and renewed every third of the lease time while the computation runs; if
-     another server holds it, this one waits, re-reading the key, and joins
-     the published result or takes over when the lease is no longer renewed
-     and expires;
+     and renewed every third of the lease time while the computation runs,
+     for at most `server.request_timeout_ms`. If another server holds it,
+     this one waits, re-reading the key, and joins the published result
+     (`other_server`) or takes over when the lease has expired. If neither
+     happens within `limits.wait_for_leader_ms`, it computes the result
+     itself and answers without storing it (`owner_slow`, `stored: false`),
+     so the owner's result is the only one written;
    - the leaf runs (retried up to `limits.leaf_retries` times for retryable
      errors) and its result is validated: type, non-negative amount, currency,
      quotes present verbatim in the document revision that was read. A result
@@ -329,9 +343,11 @@ coerced to their registered types, identical nodes of one plan are merged. See
 The candidate index uses a second identity, the **binding**
 (`bindingOf` in `ask.go`): a hash over operation name and version, the
 arguments other than the free text, source ids and revisions, model and prompt
-revision, context document, index layout version and embedding model. A
-partition is named by scope id and binding, so a search cannot see anything
-that differs in any of these.
+revision, context document, index layout version, and the identity of the
+vector space: the embedding model together with a digest of the declared
+synonyms (`embedIdentity`). A partition is named by scope id and binding, so
+a search cannot see anything that differs in any of these; changing the
+declared synonyms starts new partitions.
 
 ## 6. Data model
 
@@ -386,6 +402,18 @@ SpliceCache processes that use the same store server, prefix and scope
 secret, and survive restarts according to the persistence settings of that
 server.
 
+The client (`remoteconn.go`) works against a single store server and against
+a store cluster that partitions keys into 16,384 slots. On first use it asks
+the configured server for its slot table; a server that is not part of a
+cluster answers with an error and is then used as the only node. In a
+cluster every command is sent to the node that owns the slot of its routing
+key (CRC16 of the hash tag, modulo 16,384), with one connection pool per
+node. A redirection to a new owner updates that slot and refreshes the table
+in the background; a temporary redirection during a slot migration is
+followed for that command only; a cluster that asks to try again is retried
+after a short pause, at most five hops per operation. A cluster has one
+database only, so the URL must not name another.
+
 ### Remote store key layout
 
 Every key of a scope contains the scope id as a hash tag, so all keys of one
@@ -408,15 +436,20 @@ scope are placed together. `<p>` is `storage.prefix` (default `sc:v1`),
 | `<p>:{<s>}:usage` | hash | `bytes`, `entries` of the scope. |
 | `<p>:{<s>}:conv:<id>`, `...:trace:<id>`, `...:invalidation:<id>` | string | Blobs with a time limit. |
 | `<p>:scopes` | set | Scope ids that have been used (not hash-tagged). |
+| `<p>:{tenant:<digest>}:admit` | sorted set | Shared concurrency allowance of a tenant: one member per computing request, scored by the time its slot lapses. `<digest>` is a keyed hash of the tenant name. |
+| `<p>:{scope:<s>}:rate` | hash | Shared token bucket of a scope: `tokens`, `at`. |
 
 ### What each atomic script guarantees
 
 The scripts are executed by digest (the source is sent only when the store
 server does not know it). Each is one atomic step inside the store server.
+Each declares exactly one key - the scope's key prefix, or the limit key -
+and touches only keys that share its hash tag, which is what lets a cluster
+route it to one node.
 
 | Script | Guarantee |
 |---|---|
-| publish | The entry is written only if, at that instant, the generation equals the one the computation read, every source is at the revision it read, the lease is still held with the same token (when a lease was taken), every dependency exists with the recorded digest, and the byte and entry budgets have room. It returns the first violated condition (`epoch_changed`, `source_changed`, `lease_lost`, `dependency_gone`) and writes nothing. When the namespace is at its budget it first makes room by removing the least valuable entries, at most 32 for the byte budget and at most 4 for the entry budget; if that is not enough it returns `capacity` without storing the entry (what it removed stays removed). On success the entry, its expiry, its size, its references and the usage counters change together, and the expiry is lowered to the earliest expiry of its dependencies. |
+| publish | The entry is written only if, at that instant, the generation equals the one the computation read, every source is at the revision it read, the lease is still held with the same token (when a lease was taken), every dependency exists with the recorded digest, and the byte and entry budgets have room. It returns the first violated condition (`epoch_changed`, `source_changed`, `lease_lost`, `dependency_gone`) and writes nothing. When the namespace is at its budget it makes room by removing the least valuable entries, at most 32 for the byte budget and at most 4 for the entry budget, but only after checking that this would be enough; if it would not, it removes nothing and returns `capacity`. On success the entry, its expiry, its size, its references and the usage counters change together, and the expiry is lowered to the earliest expiry of its dependencies. |
 | remove | An entry disappears together with every reference to it and its share of the usage counters. It works for entries the store server has already expired, because the references are kept beside the entry. |
 | sweep | At most 200 expired entries per call are cleaned up, then, if the scope is over its byte budget, at most 200 entries with the lowest priority are evicted. The caller repeats it at most 50 times per scope and pass. |
 | set source | The revision only moves forward: one above the higher of the stored revision and the catalog's. |
@@ -424,6 +457,8 @@ server does not know it). Each is one atomic step inside the store server.
 | acquire lease | Ownership is granted when no other owner holds an unexpired lease; every grant gets a larger token than any before it. |
 | renew lease | The expiry of a lease is extended only for the owner and token that hold it; the token does not change. |
 | release lease | A lease is deleted only by the owner and token that hold it. |
+| admit | A request gets one of the tenant's `limits.tenant_concurrent` slots only if, after holders whose time has lapsed are dropped, fewer than the limit remain. A holder that never gives its slot back loses it at its request deadline. |
+| take | One token is removed from the scope's bucket, refilled at `limits.tenant_rate_per_s` up to the burst; an empty bucket refuses. |
 
 No operation walks the key space of the store server: cleanup pages through
 the scope's own sorted sets and sets. See
@@ -472,7 +507,7 @@ Publishing and the final re-check always use the store. See
 | Kind | What is reused | Where it shows |
 |---|---|---|
 | Stored result reuse | A published entry, found by exact key or as a similar candidate that passed the condition check | Node `action: reuse` with `reason: exact` or `semantic`; `cache.reused`; `splicecache_nodes_total{action="reuse_exact"}` / `{action="reuse_semantic"}` |
-| Joining a computation in progress | The result of a computation of the same key that another request of this process, or another server, is running | Node `action: join` with `reason: in_flight` or `other_server`; `cache.joined`; `splicecache_nodes_total{action="join"}`; a `progress` event when streaming |
+| Joining a computation in progress | The result of a computation of the same key that another request of this process, or another server, is running | Node `action: join` with `reason: in_flight`, `just_stored` or `other_server`; `cache.joined`; `splicecache_nodes_total{action="join"}`; a `progress` event when streaming |
 | Engine-side prefix reuse | Prompt-prefix computation inside the model engine, as reported by the engine | `model_cache.status` and `model_cache.cached_tokens`; `splicecache_model_cached_tokens_total`; `inference.prefix_reuse` in `/v1/info` |
 | Assembled answer reuse | The combined and rendered answer of an identical earlier request | `cache.response_reused: true`; `work` is all zero |
 
@@ -557,9 +592,10 @@ scope.
 ## 11. The RESP listener
 
 `resp.event_loop: auto` (default) serves the RESP listener on Linux with a
-small set of I/O threads (`internal/api/evloop_linux.go`); elsewhere, or with
-`off`, each connection has its own goroutine (`respsrv.go`). Commands, replies
-and errors are identical.
+small set of I/O threads (`internal/api/evloop_linux.go`); elsewhere, with
+`off`, or with `resp.tls: true` (the I/O threads work on plain sockets only),
+each connection has its own goroutine (`respsrv.go`). Commands, replies and
+errors are identical.
 
 ```mermaid
 flowchart LR
@@ -593,7 +629,11 @@ flowchart LR
   goroutine finishes it queues the reply and wakes the thread, which then
   processes the commands that arrived behind the slow one.
 - **Back-pressure and cleanup.** A reply that cannot be written at once waits
-  for writability. Idle connections are closed after
+  for writability. A client that sends commands without reading replies is
+  not read from once 1 MiB of output is waiting for it (`maxPendingOut`), or
+  while complete commands it already sent remain unprocessed; reading
+  resumes when the output has drained, and every command still gets its
+  reply (`TestRESPBackPressure`). Idle connections are closed after
   `resources.idle_timeout_s`. When a connection fails, the command running
   for it is cancelled. On shutdown idle connections are closed at once and commands
   in progress get the grace period.
@@ -603,16 +643,27 @@ See [decision 0011](decisions/0011-resp-listener-event-loop.md).
 ## 12. Limits and degraded behaviour
 
 Resource limits are described in
-[decision 0013](decisions/0013-resource-limits.md). When a dependency fails
-the server keeps running and narrows what it answers:
+[decision 0013](decisions/0013-resource-limits.md). Two of them are counted
+per tenant and can be shared by all servers that use one store:
+`limits.tenant_concurrent` (computations of a tenant running at once) and
+`limits.tenant_rate_per_s` (requests per scope). `limits.enforcement`
+decides where they are counted: `server` (each server on its own), `cluster`
+(in the store) or `auto` (default: in the store with the remote store, per
+server with the in-process store). The store keys are named with a keyed
+digest of the tenant, not its name.
+
+When a dependency fails the server keeps running and narrows what it answers:
 
 | Failure | Behaviour | Visible as |
 |---|---|---|
 | Result store unreachable | A question whose plan reads versioned sources is refused with `503 STORE_UNAVAILABLE`, because the revision of a source cannot be confirmed. A question that reads none is computed without the cache and nothing is stored. Nothing unverified is served. | `degraded: ["store"]` in the response; `/readyz` 503; `status: degraded` in `/v1/info`; `splicecache_store_errors_total`; `TestStoreOutageIsDegradedNotWrong` |
 | Embedding service unreachable or slow (`semantic.timeout_ms`) | Exact keys only; no similar candidates for this request. | `degraded: ["embedding"]`; `splicecache_engine_calls_total{kind="embedding",outcome="error"}` |
 | Model engine unreachable | Results that are already stored are served. A node that needs the engine fails with `503 ENGINE_UNAVAILABLE` after its retries. Questions the built-in rules answer without a model are unaffected. | `splicecache_engine_calls_total{kind="generate",outcome="error"}`; `degraded` in `/v1/info` |
+| Model build cannot be identified (the engine's model listing cannot be read and no earlier answer is known) | Results that depend on the model are neither reused nor stored until the build is known; the engine is still called for them. `cache: only` fails with `CACHE_INCOMPLETE`. | a note in the response; `TestUnidentifiedModelBuildIsNeverCached` |
 | Results cannot be written to the store (lease or publish calls fail) while reads work | Answers are still returned; computed results are not stored. | `store_writes` in `degraded` of `/readyz` and `/v1/info`; `splicecache_store_errors_total{op="publish"}` / `{op="lease"}` |
-| Another server owns a computation and stops (it no longer renews its lease) | Wait up to `limits.wait_for_leader_ms`, take over when the lease expires, otherwise `503 LEADER_TIMEOUT`. | `TestT10OwnerFailureIsTakenOver` |
+| Another server owns a computation and stops (it no longer renews its lease) | Wait, and take over when the lease expires. | `TestT10OwnerFailureIsTakenOver` |
+| Another server owns a computation and is slow | After `limits.wait_for_leader_ms` the waiting server computes the result itself and answers without storing it. An owner stops renewing after `server.request_timeout_ms`, so ownership cannot be held longer than a request may run. | node `reason: owner_slow`, `stored: false`; `splicecache_nodes_total{action="compute_unowned"}`; `TestSlowOwnerDoesNotFailOthers` |
+| The store cannot count shared tenant limits | The server falls back to its own per-process counting for that request instead of refusing. | `splicecache_store_errors_total{op="limits"}` |
 | Namespace budget full | The store makes room by evicting its least valuable entries; if that is not enough the result is returned but not stored (`stored: false`). | `splicecache_publish_refused_total{reason="capacity"}` |
 | Server shutting down | New questions refused with `503 SHUTTING_DOWN`; work in progress finishes within the grace period. | `/readyz` 503 |
 
@@ -624,7 +675,7 @@ success; both transitions are logged once.
 | Facility | Content | Where |
 |---|---|---|
 | Metrics | Counters by small closed label sets, a latency histogram and gauges, in the plain-text exposition format (`text/plain; version=0.0.4`) | `GET /metrics` on the diagnostics listener |
-| Statistics | Per namespace and, for operators, per server: requests, 5xx errors, eligible / reused / computed / joined results, reuse rate, percentiles, for the last 15 minutes in 10-second steps and since start; stored bytes and entries; leaf executions | `GET /v1/stats`, `SPLICE.STATS` |
+| Statistics | Per namespace and, for operators, per server: requests, errors (every refused or failed request) and server errors (5xx), eligible / reused / computed / joined results, reuse rate, percentiles, for the last 15 minutes in 10-second steps and since start; stored bytes and entries; leaf executions | `GET /v1/stats`, `SPLICE.STATS` |
 | Request records | Per request: interface, hash of the question, planner, status, cache and work counters, node reports with reuse and rejection reasons, stage timings | `GET /v1/requests/{id}/explain`, `SPLICE.EXPLAIN` |
 | Slow log | Requests slower than `observability.slowlog_ms`, with the slowest stage | `GET /v1/slowlog` |
 | Audit trail | `auth.failure`, `source.update`, `invalidation.apply`, `index.rebuild`, `config.reload`, `config.reload.rejected`, `shutdown`, as JSON lines | `observability.audit_file`, or standard error |
@@ -722,16 +773,13 @@ From [`evidence/acceptance.md`](evidence/acceptance.md), dated 2026-12-17:
 - **Platforms.** Executed on Linux x86-64 only. Windows and macOS binaries
   cross-compile; none was executed. PowerShell and launchd scripts were not
   run.
-- **Two servers.** Duplicate suppression and takeover across servers (T10)
-  were verified with two server instances inside one test process against a
-  real store server, not as two separate OS processes.
 - **Durability.** Verified for an orderly restart and for a hard kill of the
   store server process with `appendfsync everysec` (0 of 60 entries lost). A
   host crash or power loss was not tested and can lose about the last second.
-- **Not executed on the host:** the race detector (`go test -race`), the
-  container image build and `docker compose`, Helm install and any Kubernetes
-  behaviour (only `helm lint`, `helm template` and `kubectl kustomize` ran),
-  the GitHub Actions workflows.
+- **Not executed on the host:** the container image build and
+  `docker compose`, Helm install and any Kubernetes behaviour (only
+  `helm lint`, `helm template` and `kubectl kustomize` ran), the GitHub
+  Actions workflows.
 - **No latency saving was observed** in the mixed-load measurement
   (`bench/results/mixed-load.md`): at full overlap 38 computations ran instead
   of 3,947, but the demo computation is integer arithmetic, so request time
@@ -759,15 +807,18 @@ From [`evidence/acceptance.md`](evidence/acceptance.md), dated 2026-12-17:
   fixed cue lists for aspect, direction, time and negation, plus the
   requirement that the remaining content words are the same
   (`wording_differs` otherwise). It refuses valid reuses, in particular a
-  re-wording that swaps a content word for a synonym, whatever embedder is
-  used; see [decision 0003](decisions/0003-same-computation-vs-similar-wording.md).
+  re-wording that swaps a content word for another, whatever embedder is
+  used, unless the two words were declared synonyms in the policy file.
+  Nothing is inferred; see
+  [decision 0003](decisions/0003-same-computation-vs-similar-wording.md).
 - **The candidate index is in process memory**, searched linearly inside a
   partition of at most 20,000 vectors, and rebuilt from the store per scope on
   first use after a restart.
-- **The remote store is used as a single endpoint.** The client does not
-  follow cluster redirections, and the scripts receive key names as
-  arguments, not as declared keys. Keys are hash-tagged per scope, but
-  operation against a clustered store is not implemented.
+- **Store cluster support covers slot routing and redirection only.** The
+  client talks to the nodes that own slots; it does not read from replicas,
+  and it learns the topology from the one configured address (and, after
+  that, from the nodes it already knows). One scope lives on one node, so a
+  very large scope is not spread.
 - **Making room in the remote store is bounded.** When a namespace is at its
   budget, the publish script removes at most 32 of the least valuable entries
   for the byte budget and at most 4 for the entry budget. It first checks
@@ -778,16 +829,22 @@ From [`evidence/acceptance.md`](evidence/acceptance.md), dated 2026-12-17:
 - **Sampled re-verification** covers deterministic results only (section
   13): model-bound results and stored `synthesize` results are not
   recomputed.
-- **Per-process limits.** Tenant concurrency is counted per tenant name in a
-  process-wide table; with several servers each applies its own allowance.
+- **Server-wide limits are per process.** `limits.max_concurrent`,
+  `limits.queue_limit` and `resources.max_namespaces` are counted by each
+  server on its own. Tenant concurrency and rate can be shared through the
+  store (`limits.enforcement`); when the store cannot count, a server falls
+  back to its own counting for that request.
 - **The model revision** is read from the engine's model listing and kept for
-  60 seconds. If the listing cannot be read and no earlier value is known,
-  model-bound results are keyed with `unverified:<model name>`; a different
-  build served under the same name is then not told apart.
+  60 seconds; a build that changes within that time is noticed up to a minute
+  late. While the listing cannot be read and no earlier value is known,
+  model-bound results are not cached at all.
 - **YAML subset.** Configuration and catalog files are read by a parser for a
   subset of YAML: no anchors, aliases or tags, and one document per file.
-- **TLS** is available on the API listener and, with `server.admin_tls`, on
-  the diagnostics listener (same certificate). The RESP2 listener is plain.
+- **TLS** uses one server certificate for the API listener, the diagnostics
+  listener (`server.admin_tls`) and the RESP2 listener (`resp.tls`). With
+  `resp.tls` the RESP2 listener is served by goroutines, not by the event
+  loop, so the lookup throughput measured for the event loop does not apply
+  to it.
 - **The server-side scripts reach the store's command table through a name
   written as character codes** (`scriptHost` in
   `internal/store/remoteconn.go`), which makes that line harder to read in a

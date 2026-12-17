@@ -52,9 +52,10 @@ request answered entirely from stored results does not pass it.
 **Container limit detection** (`internal/ops/resources.go`). With
 `max_memory: auto` the server reads the memory limit of its control group:
 the limit at the root of the visible hierarchy (both the unified and the
-older layout), and, for a process placed in a nested group by a service
-manager, the limit of that group and of each ancestor. The smallest value
-found applies. What was resolved is logged once at start (`resources` line).
+older layout), and, following the process's own group path from
+`/proc/self/cgroup`, the limit of that group and of each ancestor - which is
+where a service manager on a plain host puts it. The tightest value found
+applies. What was resolved is logged once at start (`resources` line).
 Detection is implemented for Linux control groups only; where nothing is
 found there is no limit unless one is configured.
 
@@ -67,12 +68,32 @@ found there is no limit unless one is configured.
 | `resources.max_entries_per_namespace` | Entry budget; 0 means unlimited. Handled like the byte budget at publish; the remote store evicts at most 4 entries per publish for it. |
 | `limits.plan_memo_entries` | Memoized plans per scope; the memo is emptied when full. |
 
-### Tenant (`limits.tenant_*`)
+### Tenant (`limits.tenant_*`, `limits.enforcement`)
 
 | Key | Effect when reached |
 |---|---|
-| `limits.tenant_concurrent` | Requests of one tenant that may be computing at once, across its namespaces in this process. Beyond it: `429 TENANT_BUSY`. |
+| `limits.tenant_concurrent` | Requests of one tenant that may be computing at once, across its namespaces. Beyond it: `429 TENANT_BUSY`. |
 | `limits.tenant_rate_per_s`, `limits.tenant_burst` | Token bucket; 0 turns it off (default). Beyond it: `429 RATE_LIMITED`. The bucket is kept per scope, that is per namespace of a tenant and access group. |
+| `limits.enforcement` | Where the two limits above are counted: `server` - by each server on its own; `cluster` - in the store, shared by every server that uses it; `auto` (default) - in the store with the remote store, per server with the in-process store. |
+
+**Shared counting** (`Store.Admit`, `Store.Leave`, `Store.Take`). With
+several servers behind one store, per-server counting would give a tenant
+each server's allowance. With shared counting:
+
+- a computing slot is an entry in a sorted set of the tenant
+  (`<prefix>:{tenant:<digest>}:admit`, the digest being a keyed hash of the
+  tenant name), scored by the request's deadline. A script first drops
+  holders whose time has lapsed, then grants the slot only if fewer than the
+  limit remain. The slot is given back when the computation ends; a server
+  that dies holding slots loses them at those requests' deadlines;
+- the rate bucket is a hash per scope (`<prefix>:{scope:<id>}:rate`) refilled
+  by a script from the time since it was last touched;
+- **if the store cannot count** - the call fails - the server falls back to
+  its own per-process counting for that request instead of refusing it, and
+  counts the event in `splicecache_store_errors_total{op="limits"}`.
+
+The server-wide slots (`limits.max_concurrent`, `limits.queue_limit`) are
+always per process, since they protect the process.
 
 ### Request
 
@@ -85,7 +106,7 @@ found there is no limit unless one is configured.
 | `planner.max_parallel` | Leaves of one request computed at once. |
 | `planner.max_replans` | Re-evaluations after a source changed; then `409 VERSION_CONFLICT`. |
 | `limits.leaf_retries` | Retries of a leaf that failed with a retryable error. |
-| `limits.wait_for_leader_ms` | Wait for another server's computation; then `503 LEADER_TIMEOUT`. |
+| `limits.wait_for_leader_ms` | Wait for another server's computation; after it the waiting server computes the result itself and answers without storing it ([0007](0007-duplicate-suppression-and-leases.md)). |
 | `inference.timeout_ms`, `semantic.timeout_ms`, `storage.timeout_ms` | Time limits of calls to the model engine, the embedding service and the remote store. |
 | `ttl_s` | Can shorten the lifetime of what the request stores, never extend it. |
 
@@ -111,10 +132,15 @@ Costs and limits:
 
 - **Many keys.** Around thirty settings bound resources; defaults are
   starting values, and nothing beyond the authoring host has been measured.
-- **Per-process accounting.** Concurrency, rate and namespace counts are kept
-  in each server process. With several servers behind one store a tenant can
-  use each server's allowance. Stored bytes and entries, in contrast, are
-  accounted in the shared store.
+- **Shared counting costs store calls.** With enforcement in the store, every
+  request with a rate limit makes one store call, and every computing request
+  with a tenant allowance makes two (take the slot, give it back).
+- **Fail-open on store errors.** When the store cannot count, limits are
+  applied per server for that request, so during a store outage a tenant can
+  briefly exceed the shared allowance. The alternative, refusing requests
+  because the limiter is unavailable, was judged worse.
+- **Server-wide slots and the namespace count stay per process.** Stored
+  bytes and entries, in contrast, are accounted in the shared store.
 - **The rate limit is per scope, although its key says tenant.** A tenant
   with several namespaces has one bucket per namespace.
 - **The count of tracked namespaces only falls with a restart.**
@@ -133,7 +159,19 @@ Costs and limits:
   `TestLimitsAndValidation` (oversized question 413, empty question 400, rate
   limit 429, unknown region refused), `TestT15CancellationStoresNothing`
   (cancelled and timed-out requests store nothing; a draining server refuses
-  with 503), `TestCacheModes`.
+  with 503), `TestCacheModes`, `TestServerQueueLimit`
+  (`limits.max_concurrent` and `limits.queue_limit`: work beyond the running
+  and waiting allowance is refused, waiting work runs when a slot frees),
+  `TestTenantConcurrencyOnOneServer`, `TestNamespaceLimit`.
+- `internal/core/remote_test.go`, `TestTenantLimitsAreSharedAcrossServers`:
+  two servers on one store share the tenant's concurrency allowance and the
+  rate bucket.
+- `internal/ops/resources_test.go`: `TestContainerMemoryDetection` (limits
+  read from fake control-group trees: container root, nested service group,
+  tightest ancestor), `TestApplyResources`.
+- `internal/api/api_test.go`, `TestRESPIdleTimeoutAndConnectionLimit`
+  (`resources.idle_timeout_s` and `resources.max_connections` on the RESP2
+  listener).
 - `internal/store/contract_test.go`, `TestStoreContract`: budgets at publish
   and eviction in the sweep, on both stores.
 - `internal/config/config_test.go`: `TestSizes` (size syntax),
@@ -141,6 +179,6 @@ Costs and limits:
   `TestReloadAppliesOnlyReloadableSettings`.
 - `internal/api/api_test.go`: `TestHTTPErrorsAreStructured` (body over the
   request limit is 413).
-- Not covered by an automated test in this version: container limit
-  detection, `limits.tenant_concurrent`, `limits.queue_limit`,
-  `resources.max_namespaces` and `resources.max_connections`.
+- Not covered by an automated test in this version:
+  `resources.max_connections` on the HTTP listeners, and the fallback to
+  per-server counting when the store cannot count.

@@ -5,6 +5,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -65,6 +67,8 @@ Global options (accepted anywhere on the line)
   --timeout 30s            connection and request time limit
   --tls                    use https for the API address
   --admin-tls              use https for the diagnostics address (server.admin_tls)
+  --resp-tls               use TLS for the RESP2 listener (resp.tls)
+  --ca-file FILE           trust the certificates in FILE (PEM) for --tls, --admin-tls and --resp-tls
   --json                   print the raw JSON reply
   --help                   show help
 
@@ -84,7 +88,7 @@ const (
 
 // Options that take a value; everything else starting with "--" is a switch.
 var valued = map[string]bool{
-	"addr": true, "admin-addr": true, "resp-addr": true, "credentials-file": true, "namespace": true, "timeout": true,
+	"addr": true, "admin-addr": true, "resp-addr": true, "credentials-file": true, "ca-file": true, "namespace": true, "timeout": true,
 	"cache": true, "conversation": true, "format": true, "context-ref": true, "deadline": true, "window": true,
 	"limit": true, "source": true, "apply": true, "scope": true, "grace": true, "file": true, "ttl": true,
 }
@@ -98,6 +102,7 @@ type cli struct {
 	scheme    string
 	timeout   time.Duration
 	http      *http.Client
+	roots     *x509.CertPool // nil: the system trust store
 }
 
 type apiError struct {
@@ -159,7 +164,7 @@ func run(argv []string) int {
 		}
 		return exitOK
 	}
-	known := map[string]bool{"help": true, "json": true, "explain": true, "strict": true, "dry-run": true, "stream": true, "live": true, "tls": true, "admin-tls": true}
+	known := map[string]bool{"help": true, "json": true, "explain": true, "strict": true, "dry-run": true, "stream": true, "live": true, "tls": true, "admin-tls": true, "resp-tls": true}
 	for k := range c.opts {
 		if !valued[k] && !known[k] {
 			return fail(exitUsage, "unknown option --%s (see --help)", k)
@@ -178,9 +183,20 @@ func run(argv []string) int {
 	if c.opts["tls"] != "" {
 		c.scheme = "https"
 	}
+	if f := c.opts["ca-file"]; f != "" {
+		pem, err := os.ReadFile(f)
+		if err != nil {
+			return fail(exitUsage, "--ca-file: %v", err)
+		}
+		c.roots = x509.NewCertPool()
+		if !c.roots.AppendCertsFromPEM(pem) {
+			return fail(exitUsage, "--ca-file: no PEM certificate in %s", f)
+		}
+	}
 	c.http = &http.Client{Timeout: c.timeout, Transport: &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: c.timeout}).DialContext,
 		ResponseHeaderTimeout: c.timeout, MaxIdleConns: 2, Proxy: nil,
+		TLSClientConfig: &tls.Config{RootCAs: c.roots, MinVersion: tls.VersionTLS12},
 	}}
 	c.addr = first(c.opts["addr"], os.Getenv("SPLICECACHE_ADDR"), "127.0.0.1:7410")
 	c.adminAddr = first(c.opts["admin-addr"], os.Getenv("SPLICECACHE_ADMIN_ADDR"), "")
@@ -678,18 +694,40 @@ func (c *cli) cmdRaw(rest []string) int {
 		return fail(exitUsage, "usage: raw COMMAND [arguments], for example: raw PING")
 	}
 	addr := first(c.opts["resp-addr"], os.Getenv("SPLICECACHE_RESP_ADDR"), "127.0.0.1:7411")
-	conn, err := net.DialTimeout("tcp", addr, c.timeout)
+	var conn net.Conn
+	var err error
+	if c.opts["resp-tls"] != "" {
+		host, _, _ := net.SplitHostPort(addr)
+		conn, err = tls.DialWithDialer(&net.Dialer{Timeout: c.timeout}, "tcp", addr, &tls.Config{ServerName: host, RootCAs: c.roots, MinVersion: tls.VersionTLS12})
+	} else {
+		conn, err = net.DialTimeout("tcp", addr, c.timeout)
+	}
 	if err != nil {
-		return fail(exitDependency, "cannot reach the RESP2 listener at %s: %v\n  start the server with --resp-port to enable it", addr, rootCause(err))
+		hint := "start the server with --resp-port to enable it"
+		var certErr *tls.CertificateVerificationError
+		switch {
+		case errors.As(err, &certErr), strings.Contains(err.Error(), "x509"):
+			hint = "the server's certificate is not trusted: pass --ca-file with the certificate (or its authority)"
+		case c.opts["resp-tls"] != "" && strings.Contains(err.Error(), "first record does not look like a TLS handshake"):
+			hint = "the listener does not use TLS: leave out --resp-tls"
+		}
+		return fail(exitDependency, "cannot reach the RESP2 listener at %s: %v\n  %s", addr, rootCause(err), hint)
 	}
 	defer conn.Close()
+	noReply := func(err error) int {
+		hint := ""
+		if c.opts["resp-tls"] == "" && errors.Is(err, io.EOF) {
+			hint = "\n  the listener closed the connection; if it uses TLS (resp.tls), add --resp-tls"
+		}
+		return fail(exitFor(0, err), "no reply from %s: %v%s", addr, rootCause(err), hint)
+	}
 	conn.SetDeadline(time.Now().Add(c.timeout))
 	rd := bufio.NewReader(conn)
 	if c.token != "" {
 		conn.Write(resp.AppendCommand(nil, "AUTH", c.token))
 		v, err := resp.ReadValue(rd, 1<<20)
 		if err != nil {
-			return fail(exitFor(0, err), "no reply from %s: %v", addr, rootCause(err))
+			return noReply(err)
 		}
 		if v.Kind == resp.Error {
 			return fail(exitDenied, "%s", v.String())
@@ -702,7 +740,7 @@ func (c *cli) cmdRaw(rest []string) int {
 	conn.Write(resp.AppendCommand(nil, args...))
 	v, err := resp.ReadValue(rd, 64<<20)
 	if err != nil {
-		return fail(exitFor(0, err), "no reply from %s: %v", addr, rootCause(err))
+		return noReply(err)
 	}
 	return printRESP(v)
 }
@@ -997,8 +1035,8 @@ func pct(v any) string {
 func printStats(m map[string]any) {
 	show := func(title string, s map[string]any) {
 		w := sub(s, "window")
-		fmt.Printf("%s (last %ss): %s requests, %s/s, errors %s, node reuse %s, p50 %s ms, p95 %s ms, p99 %s ms\n", title, num(w["window_s"]),
-			num(w["requests"]), num(w["requests_per_second"]), pct(w["error_rate"]), pct(w["node_reuse_rate"]), num(w["p50_ms"]), num(w["p95_ms"]), num(w["p99_ms"]))
+		fmt.Printf("%s (last %ss): %s requests, %s/s, errors %s (server %s), node reuse %s, p50 %s ms, p95 %s ms, p99 %s ms\n", title, num(w["window_s"]),
+			num(w["requests"]), num(w["requests_per_second"]), pct(w["error_rate"]), pct(w["server_error_rate"]), pct(w["node_reuse_rate"]), num(w["p50_ms"]), num(w["p95_ms"]), num(w["p99_ms"]))
 		t := sub(s, "since_start")
 		fmt.Printf("  since start: %s requests, reused %s / computed %s / joined %s of %s cacheable results\n", num(t["requests"]), num(t["reused_nodes"]), num(t["computed_nodes"]), num(t["joined_nodes"]), num(t["eligible_nodes"]))
 	}

@@ -18,6 +18,10 @@
 #                           before the command. Needed in standard and full
 #                           mode; a demo server on this machine needs none.
 #
+# If the listener is served over TLS (resp.tls: true), each call below needs
+# "splicecache-cli --resp-tls raw ...", plus "--ca-file FILE" when the
+# certificate comes from a private certificate authority.
+#
 # The listener accepts exactly six commands: AUTH, PING, QUIT, SPLICE.ASK,
 # SPLICE.STATS and SPLICE.EXPLAIN. Every other command is answered with an
 # error, and nothing received here is forwarded to the store.

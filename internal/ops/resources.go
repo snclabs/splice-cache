@@ -18,8 +18,14 @@ type Applied struct {
 	Source      string `json:"memory_limit_source"`
 }
 
+// Where the control-group files are read from; tests point these elsewhere.
+var (
+	cgroupRoot = "/sys/fs/cgroup"
+	selfCgroup = "/proc/self/cgroup"
+)
+
 // containerMemory returns the memory limit imposed on this process by its
-// container, or 0 when there is none or it cannot be read.
+// container or service manager, or 0 when there is none or it cannot be read.
 func containerMemory() int64 {
 	read := func(path string) int64 {
 		raw, err := os.ReadFile(path)
@@ -39,17 +45,17 @@ func containerMemory() int64 {
 		}
 	}
 	// Inside a container the limit sits at the root of the visible hierarchy.
-	tighten(read("/sys/fs/cgroup/memory.max"))
-	tighten(read("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+	tighten(read(cgroupRoot + "/memory.max"))
+	tighten(read(cgroupRoot + "/memory/memory.limit_in_bytes"))
 	// A service manager on a plain host places the process in a nested
 	// group; the limit may be set there or on any ancestor.
-	if raw, err := os.ReadFile("/proc/self/cgroup"); err == nil {
+	if raw, err := os.ReadFile(selfCgroup); err == nil {
 		for _, line := range strings.Fields(string(raw)) {
 			if !strings.HasPrefix(line, "0::") {
 				continue
 			}
 			for dir := line[3:]; dir != "" && dir != "/"; dir = parentDir(dir) {
-				tighten(read("/sys/fs/cgroup" + dir + "/memory.max"))
+				tighten(read(cgroupRoot + dir + "/memory.max"))
 			}
 		}
 	}

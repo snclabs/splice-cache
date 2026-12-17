@@ -1,14 +1,14 @@
 binaries: /home/albon/PRJ/SNC/splice-cache/dist/host
-splicecache-server 0.1.0 (commit 2f3bb53, built 2026-12-16T19:52:36Z, go1.27.5 linux/amd64)
-ports: API 53025, diagnostics 48507; runtime directory: /tmp/splicecache-smoke.9uMbTR/runtime
-ok   1  the server is ready (pid 950600)
+splicecache-server 0.1.0 (commit 379b3c3, built 2026-12-17T00:12:36Z, go1.27.5 linux/amd64)
+ports: API 37159, diagnostics 48421; runtime directory: /tmp/splicecache-smoke.5VNXQm/runtime
+ok   1  the server is ready (pid 1007047)
 ok   2  ping replied PONG
 ok   3  question A: total 30000, reused 0, computed 2, leaf executions 2, cache miss
 ok   4  question B: difference 20000, reused 1, computed 1, leaf executions 1, cache partial
 ok   5  question C: total 50000, reused 2, computed 0, leaf executions 0, cache full
 ok   6  stats --json printed a JSON object
 ok   7  shutdown --grace 5s stopped the server (exit status 0)
-ok   8  a second start on port 53025 succeeded (pid 950662)
-ok   9  a start on the busy port 53025 failed with status 2: splicecache-server: the API port 53025 on 127.0.0.1 is already in use (is another splicecache-server running?); stop it or choose another port with --port
+ok   8  a second start on port 37159 succeeded (pid 1007108)
+ok   9  a start on the busy port 37159 failed with status 2: splicecache-server: the API port 37159 on 127.0.0.1 is already in use (is another splicecache-server running?); stop it or choose another port with --port
 ok   10  SIGTERM stopped the server (exit status 0)
 smoke test passed (10 checks)

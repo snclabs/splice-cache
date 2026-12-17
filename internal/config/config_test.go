@@ -287,3 +287,33 @@ observability:
 }
 
 func pick3(rng *rand.Rand, list []string) string { return list[rng.Intn(len(list))] }
+
+func TestSynonymsInPolicyFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "policy.yaml")
+	os.WriteFile(p, []byte("version: 1\nmin_similarity: 0.8\nsynonyms:\n  - [연결, 접속]\n  - [길어진, 늘어난, 증가한]\n"), 0o644)
+	c := Defaults(ModeDemo)
+	c.Semantic.PolicyFile = p
+	if err := ApplySemanticPolicy(&c); err != nil || len(c.Semantic.Synonyms) != 2 || c.Semantic.Synonyms[1][2] != "증가한" {
+		t.Fatalf("%v %v", c.Semantic.Synonyms, err)
+	}
+	for _, bad := range []string{"synonyms: [연결]\n", "synonyms:\n  - [연결]\n", "synonyms:\n  - [연결, 3]\n", "synonyms:\n  - [연결, 접속]\n  - [접속, 링크]\n"} {
+		os.WriteFile(p, []byte(bad), 0o644)
+		if err := ApplySemanticPolicy(&c); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	os.WriteFile(p, []byte("synonyms: []\n"), 0o644)
+	if err := ApplySemanticPolicy(&c); err != nil || len(c.Semantic.Synonyms) != 0 {
+		t.Errorf("an empty list: %v %v", c.Semantic.Synonyms, err)
+	}
+}
+
+func TestReloadAppliesSynonyms(t *testing.T) {
+	cur := Defaults(ModeDemo)
+	next := cur
+	next.Semantic.Synonyms = [][]string{{"연결", "접속"}}
+	merged, applied, _ := MergeReloadable(&cur, &next)
+	if len(merged.Semantic.Synonyms) != 1 || strings.Join(applied, ",") != "semantic.synonyms" {
+		t.Fatalf("%v %v", merged.Semantic.Synonyms, applied)
+	}
+}

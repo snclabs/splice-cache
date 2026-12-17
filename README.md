@@ -5,6 +5,8 @@
 SpliceCache is a standalone cache server that breaks questions into reusable
 tasks, validates shared conditions, and computes only what changed.
 
+<p align="center"><img src="docs/images/reuse.svg" alt="Four questions split into parts; later questions reuse parts computed for earlier ones" width="900"></p>
+
 [한국어 README](README.ko.md)
 
 A cache that stores one answer per question misses as soon as the question
@@ -27,7 +29,32 @@ results that read that row.
 | `full` | a store server | required | standard plus a model engine whose prefix reuse is verified at startup |
 
 The store server is an external key-value server that speaks RESP2 and
-supports server-side scripts and an append-only file.
+supports server-side scripts and an append-only file: one server or a cluster.
+
+## Where it fits
+
+SpliceCache pays off when many different questions are built from the same
+smaller answers, and those answers depend on data that changes now and then.
+
+| Use case | What gets reused | Why it is safe to reuse |
+|---|---|---|
+| **Cost and quote assistants** — prices per region, product and plan | The price of each line item for a given quantity and duration | Each result is keyed by the price row revision it read; a price change recomputes only the affected items |
+| **Spend and usage Q&A** over rate cards and contracts | Per-service, per-period amounts that many questions combine differently | Totals, differences and rankings are assembled per question, never read back from another question |
+| **Comparing documents** — incident reports, policies, contracts | Evidence extracted once per document and revision | Quotes are checked against the document revision they came from; editing one document invalidates only its evidence |
+| **Support and internal knowledge bots** with recurring sub-questions | Answers to the same underlying sub-question asked in different words | A similar wording is only a candidate; numbers, negation, time, subject and aspect must match, plus any synonyms you declare |
+| **Read-only tool calls in agents** — lookups, calculations, reports | Results per tool, arguments and source revision | Operations that change external state are excluded from reuse by design |
+| **Model serving with long shared context** | The engine's computed prompt prefix for the same instructions and documents | Isolated per tenant scope and model build; reuse is shown only when the engine reports it *(not yet verified on a real engine)* |
+
+What works today without extra code: the built-in rules answer pricing
+questions over the catalog (`service_cost`) and compare evidence across
+registered documents (`doc_evidence`); free-form questions and splitting them
+into sub-questions need a configured model engine (`llm_answer`, model-written
+plans). Other domains are added as registered operations with their own
+executors and checks.
+
+It is **not** the right tool for one-off or creative generation where no part
+repeats, for data whose freshness cannot be versioned, for actions with side
+effects, or as a general-purpose key-value store.
 
 ## Status
 
@@ -205,7 +232,8 @@ nothing was computed or stored
   with similar wording may be proposed. It is reused only if it reaches
   `semantic.min_similarity` (default 0.82) and every answer-changing
   condition (numbers, negation, time, subject, aspect, direction, remaining
-  content words) matches; otherwise the reason is recorded and it is computed.
+  content words) matches; otherwise the reason is recorded and it is
+  computed. Synonyms declared in the policy file let equivalent words meet.
 - **No guessing.** A question that lacks a condition gets HTTP 422
   `NEEDS_CLARIFICATION` with a `question` to put to the user, and nothing is
   stored: `ask "Alpha 한 대를 100시간 쓰면 얼마야?"` returns "Alpha의 지역이
@@ -216,8 +244,25 @@ nothing was computed or stored
 
 Without a model engine the built-in rules cover costs of catalog services
 (Korean and English) and evidence quoted from registered documents; other
-questions are refused with 422 `UNSUPPORTED_QUERY`. The design is described
-in [docs/architecture.md](docs/architecture.md).
+questions are refused with 422 `UNSUPPORTED_QUERY`.
+
+## Architecture
+
+<p align="center"><img src="docs/images/architecture.svg" alt="Clients, listeners, the executor pipeline, result stores, engines and operator tools" width="900"></p>
+
+Every interface goes through one executor: the question becomes a plan of
+registered operations, each part gets a key derived from what it means and
+from the source revisions it reads, stored parts are looked up together,
+similar parts are candidates that must pass a condition check, missing parts
+are computed once (joining a computation already in progress, here or on
+another server), and the answer is assembled for this question. Details:
+[docs/architecture.md](docs/architecture.md).
+
+<p align="center"><img src="docs/images/invalidation.svg" alt="A changed price row invalidates only the parts and answers that read it" width="900"></p>
+
+<p align="center"><img src="docs/images/deployment.svg" alt="Three ways to run it: a single binary, one host with Compose, Kubernetes" width="900"></p>
+
+The diagrams are generated by `docs/images/generate.py` (Python standard library only).
 
 ## Running with a store server (standard mode) and on Kubernetes
 
@@ -259,9 +304,11 @@ never installed on a cluster. More than one replica requires a store server.
 `resources.max_memory: auto` follows the container memory limit (90% of it)
 and `cpu_threads: 0` uses the CPUs the process is allowed. Each request is
 limited in question size, body size, plan size and time; each tenant and
-namespace in concurrency, request rate, stored bytes and stored entries. A
-namespace at its budget removes its least valuable entries to make room; a
-result that still does not fit is returned but not stored. Every limit, and the status code or refusal reason when it is hit:
+namespace in concurrency, request rate, stored bytes and stored entries;
+with a store server the tenant limits hold across all servers. A namespace at
+its budget removes its least valuable entries to make room; a result that
+still does not fit is returned but not stored. Every limit, and the status
+code or refusal reason when it is hit:
 [docs/operations/resource-limits.md](docs/operations/resource-limits.md).
 
 ## Security model
@@ -279,9 +326,9 @@ result that still does not fit is returned but not stored. Every limit, and the 
   withdraws a credential within seconds, without a restart.
 - **Logs.** Question text is not kept in logs or request records unless
   `observability.log_raw_queries` is set.
-- `/metrics` needs no token, the RESP listener is always plain, and TLS
-  covers the diagnostics listener only with `server.admin_tls`: keep ports
-  7411 and 7412 on loopback or a private network.
+- `/metrics` needs no token. TLS is switched on per listener (API
+  certificate, `server.admin_tls`, `resp.tls`); keep an unencrypted 7411 or
+  7412 on loopback or a private network.
 
 Details: [docs/operations/security.md](docs/operations/security.md). To report
 a vulnerability see [SECURITY.md](SECURITY.md).

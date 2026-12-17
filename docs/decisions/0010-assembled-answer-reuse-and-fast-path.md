@@ -174,8 +174,8 @@ Costs:
   but hides what the first evaluation cost.
 - The fast path serves the credential's default namespace and plain questions
   only.
-- With sampling on and N greater than 1, traffic answered entirely on the
-  fast path is not sampled, as described above.
+- With sampling on, the fast path adds one shared counter update to every
+  request it answers, and every N-th request takes the full path.
 
 ## How it is tested
 
@@ -194,6 +194,9 @@ Costs:
   `TestSampledVerificationCatchesAWrongStoredResult`: with a sample rate of 1,
   matching entries verify and stay; a stored value altered behind the cache's
   back is detected, removed and not returned; the fast path declines.
+- `internal/core/local_test.go`, `TestSamplingRateHoldsAcrossBothPaths`: with
+  a rate of 1 in 4, about a quarter of 400 requests are sampled when they are
+  offered to the fast path first.
 - `internal/core/scenario_test.go`, `TestT03PartialReuseAcrossRequests` runs
   with `storage.response_cache: false`, so per-result reuse is tested without
   the shortcut.

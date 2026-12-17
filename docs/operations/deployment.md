@@ -26,7 +26,7 @@ build that image yourself or substitute your own tag.
   server that speaks RESP2 and supports server-side scripts and an
   append-only file. You choose, install and verify it. It must run with the
   append-only file on and must not evict keys on its own; the generated
-  `store.conf` sets both.
+  `store.conf` sets both. It can be a single server or a store cluster.
 - Full mode: a model engine that speaks the chat-completions format, accepts
   an isolation salt and reports reused prompt tokens, and an embedding
   service. Not verified against a real engine.
@@ -40,7 +40,7 @@ describe that host only.
 | Port | Listener | Notes |
 |---|---|---|
 | 7410 | HTTP API | binds to 127.0.0.1 unless configured otherwise |
-| 7411 | RESP2, for command-line and scripted clients | off unless enabled |
+| 7411 | RESP2, for command-line and scripted clients | off unless enabled; TLS with `resp.tls` |
 | 7412 | diagnostics | `/livez`, `/readyz`, `/metrics` without a token; `/admin/v1/*` with one |
 
 | Mode | Needs |
@@ -153,7 +153,33 @@ SPLICECACHE_TEST_STORE_SERVER=/path/to/store-server sh scripts/e2e-standard.sh
 
 Several server processes may share one store; they must read the same scope
 secret. This was tested with two server instances in one test process, not as
-separate OS processes or hosts.
+separate OS processes or hosts. With a shared store the tenant limits
+(`limits.tenant_concurrent`, `limits.tenant_rate_per_s`) are counted in the
+store and hold across all servers (`limits.enforcement: auto`).
+
+### Store cluster
+
+*Not set up for this guide; covered by tests against a three-node cluster
+(`TestStoreContractOnCluster`, `TestClusterRedirectionIsFollowed`,
+`TestScenarioSequencesOnStoreCluster`).* The store may be a cluster that
+partitions keys into 16384 hash slots. Put the address of any one node into
+`secrets/store_url`, without a database number (a cluster has database 0
+only). The server finds out by itself that it is talking to a cluster, sends
+everything belonging to one scope to the node that owns its slot, follows
+redirections and refreshes its table when slots move. Every node needs the
+settings of `store.conf` (append-only file on, no eviction, a password), and
+every node must be reachable from every SpliceCache server.
+`splicecache-cli doctor` checks the durability settings of the node in the
+URL only. The generated Compose file and the Kubernetes manifests start a
+single store server; a cluster is yours to provide.
+
+### Encrypting the listeners
+
+With a certificate (`server.tls_cert_file`, `server.tls_key_file`) the API
+listener serves HTTPS; `server.admin_tls: true` and `resp.tls: true` extend
+it to the diagnostics and RESP2 listeners. The CLI options are `--tls`,
+`--admin-tls`, `--resp-tls`, and `--ca-file FILE` for a private certificate
+authority. Details: [security.md](security.md).
 
 ## 3. Host services
 

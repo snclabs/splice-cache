@@ -45,7 +45,7 @@ server:
   # tls_cert_file: /etc/splicecache/tls.crt   # serve the API over TLS (1.2 or later). Set both or neither.
   # tls_key_file: /etc/splicecache/tls.key
   admin_tls: false            # true: serve the diagnostics listener with the same certificate (needs the
-                              # two keys above). The RESP listener is always plain.
+                              # two keys above). For the RESP listener see resp.tls.
   runtime_dir: ""             # demo mode only: where the credential for the local CLI is written;
                               # empty means the user's configuration directory
 
@@ -55,6 +55,8 @@ resp:
   port: 7411
   event_loop: auto            # auto: readiness-driven I/O threads on Linux; off: one goroutine per connection
   io_threads: 0               # I/O threads of the event loop; 0 chooses from the CPU count
+  tls: false                  # true: serve the RESP2 listener over TLS with the server certificate
+                              # (needs server.tls_cert_file and tls_key_file; served with goroutines)
 
 auth:
   required: true              # may be false only in demo mode
@@ -69,7 +71,8 @@ storage:
   backend: remote             # remote: the store server, persistent and shared; or memory (in-process,
                               # lost on exit; every process has its own)
   url_file: /etc/splicecache/secrets/store_url    # example path. File holding resp://[:password@]host:port/db
-                                                  # (resps:// for TLS)
+                                                  # (resps:// for TLS). For a store cluster: any one node,
+                                                  # database 0
   # url: resp://127.0.0.1:6379/0                  # alternative to url_file, for a store server without a password
   prefix: "sc:v1"             # prefix of every key in the store; must start with "sc:"
   timeout_ms: 250             # time limit of one store operation
@@ -102,7 +105,9 @@ semantic:
   top_k: 8                    # candidates examined per missed result. reloadable
   min_similarity: 0.82        # lowest similarity a candidate may have; in (0, 1]. reloadable
   # policy_file: /etc/splicecache/semantic-policy.yaml     # frozen min_similarity, top_k and
-                                                           # require_condition_check; overrides the three keys here
+                                                           # require_condition_check (overriding the three keys
+                                                           # here) and declared synonyms, for example
+                                                           # synonyms: [[연결, 접속], [길어진, 늘어난, 증가한]]
   require_condition_check: true   # a candidate is reused only if every answer-changing condition matches
   timeout_ms: 3000            # time limit of one call to the embedding service
 
@@ -129,22 +134,28 @@ limits:
   tenant_concurrent: 64       # computations one tenant may run at once; beyond this 429 TENANT_BUSY. reloadable
   tenant_rate_per_s: 0        # requests per second per namespace; 0 disables rate limiting. reloadable
   tenant_burst: 0             # burst allowance of the rate limit; values below the rate count as the rate. reloadable
+  enforcement: auto           # where the three tenant limits are counted. server: each server on its own;
+                              # cluster: in the store, shared by every server using it; auto: cluster with
+                              # backend remote, server with backend memory. reloadable
   max_query_bytes: 8192       # longest question; longer ones get 413 QUERY_TOO_LARGE. reloadable
   conversation_ttl_s: 1800    # how long the conditions of a conversation are remembered
   preview_ttl_s: 120          # how long an invalidation preview may be applied
   leaf_retries: 1             # retries of one computation after a retryable failure. reloadable
-  wait_for_leader_ms: 10000   # how long to wait for a result another server is computing. reloadable
+  wait_for_leader_ms: 10000   # how long to wait for a result another server is computing; after that the
+                              # request computes it itself and answers without storing it. reloadable
   plan_memo_entries: 65536    # prepared plans remembered per namespace
   trace_buffer_size: 8192     # request records kept in memory for "explain"
   slowlog_buffer_size: 128    # slow requests kept for "slowlog"
 
 resources:
-  max_memory: auto            # soft memory limit of the process. auto: 90% of the container limit, or
+  max_memory: auto            # soft memory limit of the process. auto: 90% of the tightest limit on the
+                              # process's control group or its ancestors (container or service manager), or
                               # no cap when there is none; a size such as 2GiB; "0" removes the cap
   cache_memory: auto          # byte budget of the in-process store (storage.backend: memory).
                               # auto: half of max_memory
   cpu_threads: 0              # scheduler threads; 0 uses every CPU the process is allowed
-  max_connections: 10000      # open connections of the API listener, and of the RESP listener
+  max_connections: 10000      # open connections of the API listener (further ones wait), and of the RESP
+                              # listener (further ones are closed at once)
   max_entries_per_namespace: 0   # entry budget of one namespace; 0 means unlimited. reloadable
   max_namespaces: 10000       # namespaces one server tracks; beyond this 429 NAMESPACE_LIMIT. reloadable
   read_timeout_ms: 30000      # time limit for reading one HTTP request

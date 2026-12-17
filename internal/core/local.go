@@ -104,14 +104,6 @@ func (l *Local) AppendAnswer(dst []byte, p *Principal, query []byte) (out []byte
 		return dst, false
 	}
 	// Sampled verification needs the full path: leave every n-th request to it.
-	// (the next tick of the shared counter is the one the full path samples on)
-	// Fast-path answers count toward the sampling rate like any other; when
-	// this request's turn comes it is handed to the full path, which owes it
-	// a sample.
-	if n := uint64(cfg.Observability.VerifySampleRate); n > 0 && s.verifySeq.Add(1)%n == 0 {
-		s.verifyOwed.Add(1)
-		return dst, false
-	}
 	start := time.Now()
 	ns := p.DefaultNamespace()
 	if !p.Allows(ns) {
@@ -177,6 +169,13 @@ func (l *Local) AppendAnswer(dst []byte, p *Principal, query []byte) (out []byte
 		}
 	}
 	if p.Valid != nil && !p.Valid() {
+		return dst, false
+	}
+	// Counted only for a request this path would answer: when its turn for
+	// sampled verification comes it is handed to the full path, which owes it
+	// a sample, so the rate is one in N over both paths.
+	if n := uint64(cfg.Observability.VerifySampleRate); n > 0 && s.verifySeq.Add(1)%n == 0 {
+		s.verifyOwed.Add(1)
 		return dst, false
 	}
 

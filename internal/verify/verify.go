@@ -4,6 +4,7 @@
 package verify
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 
@@ -193,4 +194,72 @@ func Compatible(a, b Signature) (bool, string) {
 		return false, "wording_differs"
 	}
 	return true, ""
+}
+
+// Synonyms maps words an operator declared equivalent onto one spelling, so
+// that "접속 대기" and "연결 대기" are read as the same condition. Only
+// declared groups are merged; nothing is guessed.
+type Synonyms struct {
+	to     map[string]string
+	digest string
+}
+
+// NewSynonyms builds the mapping. The first word of each group is the
+// spelling the others are rewritten to. A word may belong to one group only.
+func NewSynonyms(groups [][]string) (*Synonyms, error) {
+	s := &Synonyms{to: map[string]string{}}
+	var all []string
+	for i, g := range groups {
+		if len(g) < 2 {
+			return nil, fmt.Errorf("synonym group %d needs at least two words", i+1)
+		}
+		head := stem(canon.Fold(g[0]))
+		for _, w := range g {
+			f := stem(canon.Fold(w))
+			if f == "" || strings.ContainsAny(f, " \t") {
+				return nil, fmt.Errorf("synonym group %d: %q must be one word", i+1, w)
+			}
+			if prev, dup := s.to[f]; dup && prev != head {
+				return nil, fmt.Errorf("%q appears in two synonym groups", w)
+			}
+			s.to[f] = head
+			all = append(all, f+"="+head)
+		}
+	}
+	sort.Strings(all)
+	if len(all) > 0 {
+		s.digest = canon.Hex(all)[:12]
+	}
+	return s, nil
+}
+
+// Digest identifies the mapping; it is empty when there is none.
+func (s *Synonyms) Digest() string {
+	if s == nil {
+		return ""
+	}
+	return s.digest
+}
+
+// Rewrite returns the folded text with every declared synonym replaced by
+// its group's first word; particles attached to a word are kept.
+func (s *Synonyms) Rewrite(text string) string {
+	folded := canon.Fold(text)
+	if s == nil || len(s.to) == 0 {
+		return folded
+	}
+	words := strings.Split(folded, " ")
+	for i, w := range words {
+		core := strings.TrimRight(w, "?!.,:;)\"'")
+		tail := w[len(core):]
+		if to, ok := s.to[core]; ok {
+			words[i] = to + tail
+			continue
+		}
+		st := stem(core)
+		if to, ok := s.to[st]; ok {
+			words[i] = to + core[len(st):] + tail
+		}
+	}
+	return strings.Join(words, " ")
 }

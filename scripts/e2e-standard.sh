@@ -15,10 +15,12 @@ set -eu
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 BIN=${BIN:-$ROOT/dist/host}
 case $BIN in /*) ;; *) BIN=$ROOT/$BIN ;; esac
-STORE_PORT=${STORE_PORT:-36379}
+# Free ports, picked by the operating system, so nothing else on the host collides.
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'; }
+STORE_PORT=${STORE_PORT:-$(free_port)}
 STORE_SERVER=${SPLICECACHE_TEST_STORE_SERVER:-}
-API_PORT=${API_PORT:-37410}
-ADMIN_PORT=${ADMIN_PORT:-37412}
+API_PORT=${API_PORT:-$(free_port)}
+ADMIN_PORT=${ADMIN_PORT:-$(free_port)}
 
 [ -n "$STORE_SERVER" ] && [ -x "$STORE_SERVER" ] || { echo "e2e-standard: set SPLICECACHE_TEST_STORE_SERVER to a store server binary" >&2; exit 2; }
 [ -x "$BIN/splicecache-server" ] && [ -x "$BIN/splicecache-cli" ] || { echo "e2e-standard: binaries not found in $BIN" >&2; exit 2; }

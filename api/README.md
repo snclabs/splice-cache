@@ -76,13 +76,19 @@ six commands itself and answers every other command with an error
 | `resp.bind` | address; defaults to `server.bind` |
 | `resp.event_loop` | `auto` (default): I/O threads on Linux, one goroutine per connection elsewhere; `off`: goroutines everywhere |
 | `resp.io_threads` | number of I/O threads; 0 (default) means half the usable CPUs, at least 1, at most 16 |
+| `resp.tls` | `true` serves the listener over TLS with the server certificate (`server.tls_cert_file`, `server.tls_key_file`); default `false` |
 
-The listener has no TLS of its own. Limits that apply: a command may have at
-most 64 arguments and `server.max_request_bytes` bytes of arguments; a
-connection idle for more than `resources.idle_timeout_s` is closed;
-`resources.max_connections` bounds open connections (with I/O threads a
-connection beyond the limit is closed at once, with goroutines it waits to be
-accepted).
+With `resp.tls` the listener is served with one goroutine per connection on
+every platform; the I/O threads handle plain sockets only.
+
+Limits that apply: a command may have at most 64 arguments and
+`server.max_request_bytes` bytes of arguments; a connection idle for more
+than `resources.idle_timeout_s` is closed; `resources.max_connections` bounds
+open connections (with I/O threads a connection beyond the limit is closed at
+once, with goroutines it waits to be accepted). With I/O threads, a client
+that sends commands without reading the replies is not read from any further
+once 1 MiB of replies is waiting for it; reading resumes when it has caught
+up, and no reply is dropped.
 
 ### The project's client
 
@@ -91,8 +97,9 @@ splicecache-cli raw COMMAND [arguments]
 ```
 
 sends one command and prints the reply. The address comes from `--resp-addr`,
-then `SPLICECACHE_RESP_ADDR`, then `127.0.0.1:7411`. When the CLI has a token
-it sends `AUTH` first. A bulk or simple reply is printed to standard output;
+then `SPLICECACHE_RESP_ADDR`, then `127.0.0.1:7411`. `--resp-tls` connects
+over TLS (for a listener started with `resp.tls`), and `--ca-file` names the
+certificates to trust. When the CLI has a token it sends `AUTH` first. A bulk or simple reply is printed to standard output;
 an error reply is printed to standard error and sets the exit status: 3 for
 `NOAUTH`, `WRONGPASS` and `FORBIDDEN` errors, 2 for an unknown command or a
 usage error, 6 for any other error reply.

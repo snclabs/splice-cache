@@ -52,6 +52,7 @@ smoke: build
 
 e2e: build
 	sh scripts/e2e-standard.sh
+	sh scripts/e2e-two-servers.sh
 
 image:
 	docker build \

@@ -28,9 +28,9 @@ and 503 to exit status 4, 504 to 5, and 409 and 422 to 6.
 | `max_memory` | `auto` | A soft limit handed to the Go runtime: the garbage collector works harder to stay below it. It is not a hard cap; the hard cap is the container or service limit, above which the kernel kills the process. |
 | `cache_memory` | `auto` (half of the memory limit) | Budget of the in-process store over all namespaces. When a new result does not fit, the namespace being written evicts its least valuable entries; if that does not make room, the result is returned but not stored (`splicecache_publish_refused_total{reason="capacity"}`). Has no effect with `storage.backend: remote`. |
 | `cpu_threads` | `0` | Number of threads running Go code. 0 leaves the choice to the runtime. |
-| `max_connections` | `10000` | API listener: further connections are not accepted until one closes; they wait in the kernel's queue. RESP listener on Linux (event loop): further connections are closed at once. RESP listener elsewhere: they wait. The diagnostics listener is not limited. |
+| `max_connections` | `10000` | API listener: further connections are not accepted until one closes; they wait in the kernel's queue. RESP listener: further connections are closed at once. The diagnostics listener is not limited. |
 | `max_namespaces` | `10000` | A request for a namespace the server does not track yet gets 429 `NAMESPACE_LIMIT`. The count only falls with a restart. |
-| `read_timeout_ms`, `write_timeout_ms`, `idle_timeout_s`, `max_header_bytes` | 30000, 120000, 120, 16384 | The connection is closed, or the request is refused by the HTTP layer before it reaches the server's own handlers. |
+| `read_timeout_ms`, `write_timeout_ms`, `idle_timeout_s`, `max_header_bytes` | 30000, 120000, 120, 16384 | The connection is closed, or the request is refused by the HTTP layer before it reaches the server's own handlers. `idle_timeout_s` also closes idle connections of the RESP listener. |
 
 ### How `auto` resolves
 
@@ -46,20 +46,23 @@ INFO resources cpu_threads=2 memory_limit_bytes=536870912 memory_limit_source=co
 
 With `max_memory: auto` the server looks for a memory limit in
 `/sys/fs/cgroup/memory.max`, in `/sys/fs/cgroup/memory/memory.limit_in_bytes`,
-and in the cgroup named by `/proc/self/cgroup` and each of its parents. It
-takes the tightest one and uses 90% of it. If none is found there is no cap,
-and `cache_memory: auto` then means no cache budget either.
+and on the process's own control group, named by `/proc/self/cgroup`, and
+each of its ancestors. That covers a limit set by a container runtime and one
+set by a service manager on a plain host. It takes the tightest one and uses
+90% of it. If none is found there is no cap, and `cache_memory: auto` then
+means no cache budget either.
 
 | Where it runs | What `auto` finds |
 |---|---|
 | Docker, Compose | the container memory limit (`SPLICECACHE_MEMORY` in `.env`, default `1g`) |
 | Kubernetes | `resources.limits.memory` of the container. Chart and manifests ship `1Gi`. They also pass the CPU limit, rounded up to whole cores, as `SPLICECACHE_RESOURCES__CPU_THREADS` |
-| systemd | `MemoryMax` of the unit (shipped: `2G`). See [deploy/systemd/README.md](../../deploy/systemd/README.md) for systemd versions on which the limit is not visible to the service; set an explicit size there |
+| systemd | `MemoryMax` of the unit (shipped: `2G`), found on the service's own control group |
 | macOS, Windows, a plain shell | nothing: no cap. Set a size, for example `resources.max_memory: 2GiB` or `SPLICECACHE_RESOURCES__MAX_MEMORY=2GiB` |
 
-The first three rows describe what the code reads. Only the plain-shell case
-and an explicit size were executed on the authoring host; Docker, Kubernetes
-and a running systemd service were not.
+The lookup is covered by `TestContainerMemoryDetection` and
+`TestApplyResources`. On the authoring host only the plain-shell case and an
+explicit size were run with the real server; a container, a pod and a running
+systemd service were not.
 
 With `storage.backend: remote` each server also keeps up to `storage.local_tier_bytes`
 (256 MiB) of copies of entries it has read. Keep the memory limit comfortably
@@ -88,11 +91,37 @@ from stored results does not queue.
 |---|---|---|---|
 | Computations at once, per server | `limits.max_concurrent` | 256 | Further computations wait. |
 | Waiting computations, per server | `limits.queue_limit` | 1024 | 429 `SERVER_BUSY`, retryable. |
-| Computations at once, per tenant and server | `limits.tenant_concurrent` | 64 | 429 `TENANT_BUSY`, retryable. 0 removes the limit. |
-| Request rate, per namespace | `limits.tenant_rate_per_s`, `limits.tenant_burst` | 0 (off) | 429 `RATE_LIMITED`, retryable. Applies to every request, stored or not. |
-| Waiting for another server's computation | `limits.wait_for_leader_ms` | 10000 | 503 `LEADER_TIMEOUT`, retryable. |
+| Computations at once, per tenant | `limits.tenant_concurrent` | 64 | 429 `TENANT_BUSY`, retryable. 0 removes the limit. Counted per server or across servers, see below. |
+| Request rate, per namespace | `limits.tenant_rate_per_s`, `limits.tenant_burst` | 0 (off) | 429 `RATE_LIMITED`, retryable. Applies to every request, stored or not. Counted per server or across servers, see below. |
+| Waiting for another server's computation | `limits.wait_for_leader_ms` | 10000 | No refusal. The request computes the result itself and answers without storing it: the node is reported as `compute` with reason `owner_slow` and `"stored": false`, and `splicecache_nodes_total{action="compute_unowned"}` counts it. |
 | Stored bytes, per namespace | `storage.max_namespace_bytes` | 536870912 | See below. |
 | Stored entries, per namespace | `resources.max_entries_per_namespace` | 0 (unlimited) | See below. |
+
+### Where tenant limits are counted
+
+`limits.enforcement` decides whether the two tenant limits hold per server or
+for the whole installation:
+
+| Value | Counting |
+|---|---|
+| `server` | Each server counts on its own. With three servers a tenant can run three times `tenant_concurrent`. |
+| `cluster` | Counted in the store and shared by every server that uses it. Tenant names are stored only as keyed digests. |
+| `auto` (default) | `cluster` with `storage.backend: remote`, `server` with the in-process store. |
+
+If the store cannot count (it is unreachable or refuses writes), a server
+falls back to its own count for that request and increments
+`splicecache_store_errors_total{op="limits"}`. `limits.max_concurrent`,
+`limits.queue_limit` and `resources.max_namespaces` are always per server.
+
+### A slow or stuck owner
+
+When several servers need the same missing result, one of them owns the
+computation and the others wait for it. An owner renews its ownership every
+third of `storage.lease_ttl_ms`, for at most `server.request_timeout_ms`; a
+stuck owner therefore cannot hold a result longer than that. A waiting
+request gives up after `limits.wait_for_leader_ms`, computes the result
+itself and answers without storing it, so a slow owner delays others but does
+not fail them.
 
 `splicecache-cli stats` shows usage against the byte budget:
 
@@ -157,6 +186,18 @@ fits below `maxmemory`, and alert on `splicecache_degraded` and on store
 errors (the rules in [deploy/observability](../../deploy/observability/README.md)
 do).
 
+With a store cluster, `maxmemory` applies to each node, and a namespace lives
+on the node that owns its slot. Budget per node, not for the cluster as a
+whole.
+
+## The RESP listener under load
+
+- A client that sends commands without reading the replies is not read from
+  while about 1 MiB of replies waits for it. It still receives every reply;
+  it just cannot make the server buffer without bound.
+- Idle connections are closed after `resources.idle_timeout_s`.
+- Connections beyond `resources.max_connections` are closed at once.
+
 ## Container, service and pod limits
 
 | Platform | Where | Shipped values |
@@ -183,3 +224,20 @@ Metrics worth watching: `splicecache_queued`, `splicecache_in_flight`,
 `splicecache_entries_removed_total` (a rising `cause="evicted_on_write"`
 means a namespace is working at its budget), `splicecache_cache_bytes`
 (in-process store) and `splicecache_local_tier_bytes` (store server).
+
+## Tests behind this page
+
+| Limit | Test |
+|---|---|
+| Computation queue per server | `TestServerQueueLimit` |
+| Tenant concurrency on one server, and shared across servers | `TestTenantConcurrencyOnOneServer`, `TestTenantLimitsAreSharedAcrossServers` |
+| Tracked namespaces | `TestNamespaceLimit` |
+| Byte and entry budgets of a namespace | `TestT14CapacityLimits`, `TestRemoteStoreMakesRoomWithinItsBudget` |
+| A slow owner does not fail others | `TestSlowOwnerDoesNotFailOthers` |
+| RESP back-pressure, idle timeout, connection limit | `TestRESPBackPressure`, `TestRESPIdleTimeoutAndConnectionLimit` |
+| Memory limit detection and `auto` | `TestContainerMemoryDetection`, `TestApplyResources` |
+| `strict` and `bounded` read consistency | `TestReadConsistency` |
+
+The tests named `…AcrossServers`, `TestRemoteStore…`, `TestSlowOwner…` and
+`TestReadConsistency` need a real store server
+(`SPLICECACHE_TEST_STORE_SERVER`); without it they report `NOT RUN`.

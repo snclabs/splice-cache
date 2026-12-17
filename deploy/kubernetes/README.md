@@ -116,7 +116,9 @@ Before applying:
 With in-process storage (demo mode, or `storage.backend: memory`) every pod
 keeps its own separate cache: a result stored by one pod is not visible to
 the others, and an invalidation reaches only the pod that received it. Run
-more than one replica only with remote storage. All replicas must also read
+more than one replica only with remote storage. With remote storage the
+tenant limits are counted in the store and shared by all replicas
+(`limits.enforcement: auto`). All replicas must also read
 the same scope secret, because it is an input to the identifiers under which
 entries are stored; mounting one Secret into every pod, as these manifests
 do, guarantees that.

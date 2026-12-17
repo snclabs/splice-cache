@@ -37,14 +37,21 @@ image. Build from source.
 - Candidates found by similarity are reused only when they reach the
   configured threshold and every answer-changing condition matches; the
   reason for a rejection is recorded. A built-in lexical embedder needs no
-  service; an embedding service can be configured instead.
+  service; an embedding service can be configured instead. Synonyms declared
+  in the semantic policy file let equivalent words meet; nothing beyond the
+  declared groups is assumed.
 - Row-level invalidation: every price row and document has its own revision.
   Changing one removes only the results that read it. Invalidation by preview
   and apply, for one source or a whole namespace.
 - A result computed from a source revision that changed meanwhile is not
   published; the request is evaluated again on the new revision.
 - One computation per key for simultaneous requests, inside one server and
-  across servers that share a store, with takeover when the owner stalls.
+  across servers that share a store, with takeover when the owner stalls. A
+  request waiting for a slow owner computes the result itself after
+  `limits.wait_for_leader_ms` and answers without storing it, instead of
+  failing.
+- When the build of the model engine cannot be identified, results that
+  depend on the model are neither reused nor stored.
 - Cache modes `normal`, `only`, `bypass` and `refresh`. Response formats
   `text`, `table` and `json`. Streaming replies as server-sent events with the
   answer only in the final event.
@@ -58,19 +65,24 @@ image. Build from source.
 - Roles `reader`, `operator` and `admin`. Scopes isolate tenant, access group
   and namespace under a server secret. Credentials are stored as digests and
   reloaded within seconds; a withdrawn credential stops requests in flight.
-- Limits for the process (`resources.*`, with `auto` following the container
-  memory limit), per request, and per tenant and namespace (`limits.*`,
-  `storage.max_namespace_bytes`, `resources.max_entries_per_namespace`).
+- Limits for the process (`resources.*`, with `auto` following the memory
+  limit of the container or service), per request, and per tenant and
+  namespace (`limits.*`, `storage.max_namespace_bytes`,
+  `resources.max_entries_per_namespace`). With a shared store the tenant
+  limits are counted in the store and hold across all servers
+  (`limits.enforcement`).
 - Configuration from a file, `SPLICECACHE_*` environment variables and
   options, validated as a whole before anything starts; `config check` and
   `config reload` for the keys that can change without a restart.
-- Observability: Prometheus metrics, windowed statistics, a slow log and
-  per-request records without question text by default, an audit trail, and
-  sampled verification of reused results
-  (`observability.verify_sample_rate`).
-- Optional TLS on the API listener (`server.tls_cert_file`,
-  `server.tls_key_file`) and on the diagnostics listener
-  (`server.admin_tls`).
+- Observability: Prometheus metrics, windowed statistics that report all
+  errors and server-side errors separately, a slow log and per-request
+  records without question text by default, an audit trail, and sampled
+  verification of reused results (`observability.verify_sample_rate`).
+- Optional TLS on each listener: the API (`server.tls_cert_file`,
+  `server.tls_key_file`), diagnostics (`server.admin_tls`) and RESP2
+  (`resp.tls`).
+- The RESP2 listener applies back-pressure to clients that do not read their
+  replies, closes idle connections and closes connections beyond the limit.
 - Graceful shutdown on a signal or through the API.
 
 ### CLI
@@ -78,7 +90,9 @@ image. Build from source.
 - `splicecache-cli`: `ask`, `plan`, `explain`, `ping`, `version`, `info`,
   `health`, `doctor`, `stats`, `slowlog`, `cache inspect`, `cache ttl`,
   `invalidate`, `index rebuild`, `source get`, `source set`, `config check`,
-  `config reload`, `shutdown`, and `raw` for the RESP2 listener.
+  `config reload`, `shutdown`, and `raw` for the RESP2 listener. Options
+  `--tls`, `--admin-tls`, `--resp-tls` and `--ca-file` for encrypted
+  listeners.
 - A demo server on the same machine is found without options or credentials.
 - Documented exit codes: 0 ok, 2 bad arguments or configuration, 3 permission
   denied, 4 dependency unavailable, 5 timeout, 6 validation failed.
@@ -96,6 +110,8 @@ image. Build from source.
   computation runs, expiry and cleanup, and the same eviction of the least
   valuable entries when a namespace reaches its budget. A local tier keeps
   copies of entries already read.
+- The store server may be a single server or a store cluster; the client
+  finds the node that owns each scope and follows redirections.
 - Read consistency `strict` or `bounded`.
 - A restore procedure that does not bring back invalidated results
   ([docs/operations/backup-restore.md](docs/operations/backup-restore.md)).
@@ -131,9 +147,13 @@ Taken from the acceptance record,
   verified scope.
 - Model-written plans and model-based evidence extraction were validated
   against a stand-in only.
-- Candidate search was verified with the built-in lexical embedder, which
-  recognises re-wording but not synonyms. It was not run with an embedding
-  service.
+- Reuse by resemblance is conservative. It was verified with the built-in
+  lexical embedder, which recognises re-wording but not synonyms, and at a
+  lowered threshold; at the default threshold few re-worded questions are
+  reused unless synonyms are declared in the policy file. It was not run with
+  an embedding service.
+- After restoring a backup of the store the cache starts empty: the
+  mandatory new generation makes the restored results unreachable.
 - Everything was run on one Linux x86-64 host. The macOS and Windows binaries
   cross-compile; none was executed. The PowerShell and launchd scripts were
   not run.

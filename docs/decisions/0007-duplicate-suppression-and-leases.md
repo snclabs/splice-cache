@@ -1,7 +1,8 @@
 # 0007 - One computation per key: in-process flights and store leases
 
 Status: accepted, in force for 0.1.0. Verified with two server instances in
-one test process; not run as two separate OS processes.
+one test process and with two separate server processes
+(`scripts/e2e-two-servers.sh`).
 
 ## Context
 
@@ -13,6 +14,8 @@ to save, and for a model call the waste is large. The requirement:
 - concurrent requests for the same key compute it once, in one process and
   across several server processes sharing a store;
 - a server that stops while computing must not block the key for long;
+- a server that is alive but slow must not make the requests waiting on it
+  fail;
 - a server that was presumed dead and comes back late must not overwrite
   anything with its result.
 
@@ -35,6 +38,14 @@ it holds the lock and publishes over the new owner's work.
 that expires and carries a fencing token which the publish step checks.**
 Chosen.
 
+For a waiter whose owner does not finish in time, two further options were
+weighed. Failing the waiter with a retryable error keeps the "compute once"
+rule absolute but turns one slow computation into errors for everyone behind
+it. Letting the waiter take the lease away from a live owner would have two
+servers computing and both trying to publish. Chosen instead: the waiter
+computes for itself and answers, and does not publish, so the owner's result
+remains the only one written.
+
 ## Decision
 
 ### Inside one process: flights
@@ -51,6 +62,11 @@ time - and the joiner's own deadline still holds, the joiner computes the
 result itself. Any other failure is returned to each joiner as its own copy
 of the error, under its own request id.
 
+With the in-process store the leader looks the key up once more before it
+computes, because a concurrent request may have stored the result between
+this request's lookup and its taking the lead; such a result is taken as a
+join with `reason: just_stored`.
+
 ### Across processes: leases with fencing tokens
 
 Only with a shared store. The leader of a flight asks the store for ownership
@@ -61,14 +77,20 @@ of the key (`Store.Acquire`):
   gets a **token** larger than any issued before.
 - While the computation runs, the owner renews the lease every third of the
   lease time (`Store.Renew`), which extends the expiry without changing the
-  token. Renewal stops when the computation ends or when the store reports
-  that ownership was lost. A process that has stopped - crashed, or frozen -
-  does not renew, so its lease runs out.
+  token. Renewal stops when the computation ends, when the store reports
+  that ownership was lost, or when the computation has run for
+  `server.request_timeout_ms`, the longest any request may run: a stuck
+  owner cannot hold a key beyond that. A process that has stopped -
+  crashed, or frozen - does not renew, so its lease runs out.
 - Not granted: the server waits, starting at 15 ms and doubling to 120 ms,
   and each round re-reads the key. If the entry has appeared, it joins
   (`reason: other_server`). If the lease has gone, the next round acquires
-  it: that is the takeover. After `limits.wait_for_leader_ms` (default
-  10,000 ms) it gives up with `503 LEADER_TIMEOUT`.
+  it: that is the takeover.
+- Not granted for `limits.wait_for_leader_ms` (default 10,000 ms): the owner
+  is alive and slow. The waiting server stops waiting, computes the result
+  itself and answers. It does not publish: the node is reported as
+  `action: compute`, `reason: owner_slow`, `stored: false`, and counted in
+  `splicecache_nodes_total{action="compute_unowned"}`.
 - Right after acquiring, the key is read once more, because the previous
   owner may have published in between.
 
@@ -107,10 +129,15 @@ returns its computed value to its own caller, reported with `stored: false`.
 Gained:
 
 - In the acceptance run, 20 simultaneous requests for one key across two
-  servers produced 1 computation and 19 joins; with the owner stalled, the
-  other server took over after roughly the lease time (400 ms), and the stalled
-  owner's result was refused (`lease_lost`).
+  servers produced 1 computation and 19 joins; with the owner stopped, the
+  other server took over after roughly the lease time (400 ms), and the
+  stopped owner's late result was refused (`lease_lost`); with the owner
+  alive but slow, the waiting server answered without storing. With two
+  separate server processes, 20 simultaneous requests over both computed the
+  result once.
 - A crashed owner delays a key by at most the lease time.
+- A slow owner delays others by at most `limits.wait_for_leader_ms`, and
+  nobody fails because of it.
 - A computation that takes longer than the lease keeps its ownership and its
   result is stored, so the lease time can be short without being tied to the
   longest computation.
@@ -124,10 +151,15 @@ Costs:
   fails because the store is unreachable is simply tried again at the next
   tick; if the store stays unreachable for a whole lease time the lease
   expires and the eventual publish is refused.
-- **A live but stuck computation holds its key.** As long as the process
-  keeps renewing, other servers wait for it up to
-  `limits.wait_for_leader_ms` and then fail with `LEADER_TIMEOUT`; they do
-  not take over. The computation itself is bounded by its request deadline.
+- **A slow owner causes duplicate work.** Every request that waits longer
+  than `limits.wait_for_leader_ms` on a live owner computes the result
+  again for itself, and none of those results is stored. "Once per key" is
+  therefore a rule for the normal case, not for a slow one; with an expensive
+  computation the wait time should be set with that in mind.
+- **A stuck owner holds the right to store for up to
+  `server.request_timeout_ms`** plus one lease time. Until then other
+  servers answer without storing; afterwards the next request takes
+  ownership and stores.
 - **Waiting is polling**, not notification: a waiting server learns of the
   result up to 120 ms after it was published, and each round costs store
   calls.
@@ -153,11 +185,17 @@ Costs:
   on one store), `TestT10OwnerFailureIsTakenOver` (the owner stops; takeover
   after the lease time; the late publish is refused and counted as
   `lease_lost`), `TestLeaseIsRenewedDuringALongComputation` (a computation
-  three times as long as the lease is stored, with no `lease_lost`).
+  three times as long as the lease is stored, with no `lease_lost`),
+  `TestSlowOwnerDoesNotFailOthers` (a live, slow owner: the other server
+  answers with `owner_slow` and does not store; after the longest request
+  time the owner stops renewing, the next request takes ownership and
+  stores, and the stuck owner's late result is not stored).
 - `internal/store/contract_test.go`, `TestStoreContract`: two owners at once
   are refused; takeover after expiry yields a larger token; the expired owner
   cannot publish or renew; the current owner can do both, and renewing does
   not change the token; a stale release does not free the current lease.
   Runs against both stores.
+- `scripts/e2e-two-servers.sh` (log in `../evidence/e2e-two-servers.log`):
+  two separate server processes on one store server.
 - Acceptance record T10 (`../evidence/acceptance.md`): PASS with two server
-  instances in one test process; NOT_RUN as two OS processes.
+  instances in one test process and with two separate server processes.

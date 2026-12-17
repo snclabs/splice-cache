@@ -21,6 +21,7 @@ SPLICECACHE_TEST_STORE_URL=resp://127.0.0.1:6379/0 go test -count=1 ./...
 
 sh scripts/build.sh && sh scripts/smoke.sh dist/host      # demo package, real binaries
 SPLICECACHE_TEST_STORE_SERVER=/path/to/store-server sh scripts/e2e-standard.sh   # standard profile
+SPLICECACHE_TEST_STORE_SERVER=/path/to/store-server sh scripts/e2e-two-servers.sh # two server processes
 go run ./bench/respbench -addr 127.0.0.1:7411             # lookup throughput
 go run ./bench/loadgen -token-file <admin token file>     # mixed load
 ```
@@ -46,7 +47,7 @@ Logs of the runs recorded here: `go-test.log`, `smoke-linux.log`,
 | T07 | **PASS** | Discounted total 27,000, later single request 10,000 from cache; one price row changed to 120: A 32,000, B difference 18,000, C 50,000 untouched, the unrelated service never recomputed | `TestT07CoupledDiscountAndRowLevelInvalidation` |
 | T08 | **PASS** | A computation held while its source row changed: late publish refused (`source_changed`), answer re-evaluated on the new revision, unrelated entries still hit, preview issued before the change refused (`PLAN_STALE`) | `TestT08LateResultIsNotPublished`, `TestInvalidationPreviewThenApply` |
 | T09 | **PASS** against a real store server | Two entries with different lifetimes; application and store both stopped and started: valid entry hit with an unchanged deadline, entry that expired during the outage missed. Hard kill of the store (`appendfsync everysec`): 0 of 60 entries lost. This was a process kill; a host crash or power loss was not tested and can lose about the last second | `TestT09RestartKeepsValidEntries`, `TestT09CrashLossIsReported`, `e2e-standard.log` |
-| T10 | **PASS** against a real store server, with two server instances inside one test process. **NOT_RUN** as two separate OS processes | 20 simultaneous requests for one key across two servers: 1 computation, 19 joined. Owner stalled: the other server took over after roughly the lease time (lease 400 ms); the stalled owner's late result was refused (`lease_lost`) | `TestT10TwoServersComputeOnce`, `TestT10OwnerFailureIsTakenOver`, `TestT10ConcurrentRequestsComputeOnce` |
+| T10 | **PASS** against a real store server: two server instances in one test process, and two separate server processes | In-process: 20 simultaneous requests for one key across two servers: 1 computation, 19 joined; owner stopped: the other server took over after roughly the lease time (lease 400 ms) and the stopped owner's late result was refused (`lease_lost`); owner alive but slow: the waiting server answered without storing. Two OS processes: 20 simultaneous requests over both computed the result once, and a price changed through one was seen by the other (`scripts/e2e-two-servers.sh`, `e2e-two-servers.log`) | `TestT10TwoServersComputeOnce`, `TestT10OwnerFailureIsTakenOver`, `TestSlowOwnerDoesNotFailOthers`, `TestT10ConcurrentRequestsComputeOnce`, `scripts/e2e-two-servers.sh` |
 | T11 | **PASS** | Other tenant, other access group, ungranted namespace, credential withdrawn mid-request, fabricated evidence: no result, candidate, statistic, explanation or entry crossed a scope; the unverifiable result was not stored | `TestT11Isolation`, `TestUnverifiableEvidenceIsNeverStored`, `TestStoreContract` |
 | T12 | **NOT_RUN** | Needs a real model engine with prefix reuse. The probe (first use, same boundary, other boundary: reused tokens 0, positive, 0) is implemented and exercised only against a scripted stand-in. Run on a host with an engine: `splicecache-cli doctor --strict` | — |
 | T13 | **NOT_RUN** for a real engine | Against the scripted stand-in only: a changed model revision or prompt revision is not reused; missing reused-token figures are reported as `unknown`, never as zero | `TestT13ModelBoundResultsAndTokenAccounting`, `TestDoctorReportsWhatItObserved` |
@@ -91,7 +92,7 @@ Also verified, beyond the numbered tests:
 | F06 reassembly | Verified | `internal/compose` |
 | F07 expiry and cleanup | Verified on both stores | `internal/store` |
 | F08 dependency and consistency checks | Verified | `internal/core`, `internal/store` |
-| F09 persistence and recovery | Verified against a real store server | `internal/store/remote.go` |
+| F09 persistence and recovery | Verified against a real store server and a three-node store cluster | `internal/store/remote.go` |
 | F10 model prefix reuse | **NOT_RUN** (`unverified`): implemented, never executed against a real engine | `internal/engine` |
 
 Because F10 has no real-environment evidence, this build is not a completed
@@ -125,11 +126,39 @@ What this does and does not show:
   other than Linux, where the listener uses one goroutine per connection.
 - The load generator shared the machine with the server.
 
+## Concurrency safety
+
+The whole suite, including the 10,000 scenario cases and the tests against a
+real store server and a three-node store cluster, ran under Go's race
+detector with no race reported (`race.log`). The detector was confirmed to
+work with the same toolchain by a deliberately racy test, which it caught.
+
+```bash
+CC="zig cc" CGO_ENABLED=1 go test -race ./...    # any C compiler works; Zig 0.17.1 was used here
+```
+
+## Limits and settings covered by tests
+
+| Limit or setting | Test |
+|---|---|
+| `limits.max_concurrent`, `limits.queue_limit` | `TestServerQueueLimit` |
+| `limits.tenant_concurrent` on one server and shared through the store | `TestTenantConcurrencyOnOneServer`, `TestTenantLimitsAreSharedAcrossServers` |
+| `limits.tenant_rate_per_s`, `limits.tenant_burst`, shared through the store | `TestLimitsAndValidation`, `TestTenantLimitsAreSharedAcrossServers` |
+| `resources.max_namespaces` | `TestNamespaceLimit` |
+| `resources.max_connections`, `resources.idle_timeout_s` (RESP2 listener) | `TestRESPIdleTimeoutAndConnectionLimit` |
+| Output back-pressure on the RESP2 listener | `TestRESPBackPressure` |
+| `resources.max_memory: auto` (container and service control groups) | `TestContainerMemoryDetection`, `TestApplyResources` |
+| `storage.read_consistency` (strict and bounded) | `TestReadConsistency` |
+| `resp.tls`, `server.admin_tls` | `TestRESPOverTLS`, configuration tests |
+| Slow owner of a computation, lease renewal and its cap | `TestSlowOwnerDoesNotFailOthers`, `TestLeaseIsRenewedDuringALongComputation` |
+| Unidentified model build | `TestUnidentifiedModelBuildIsNeverCached` |
+| Store cluster: routing, redirection, contract, scenario | `TestStoreContractOnCluster`, `TestClusterRedirectionIsFollowed`, `TestScenarioSequencesOnStoreCluster` |
+| Declared synonyms | `TestDeclaredSynonymsAllowEquivalentWording`, `TestSynonymsRewrite`, `TestSynonymsInPolicyFile` |
+
 ## Not executed on this host
 
 | Item | Why | How to run it |
 |---|---|---|
-| Race detector (`go test -race`) | Needs a C toolchain; none installed | CI runs it on Linux and macOS |
 | Container image build, `docker compose up` | Docker not installed | CI jobs; `docker build .` |
 | Helm install, Kubernetes behaviour | No cluster was touched; only `helm lint`, `helm template` and `kubectl kustomize` ran | `helm install` on a test cluster, then `helm test` |
 | Windows and macOS execution, PowerShell and launchd scripts | No such host | CI smoke jobs |

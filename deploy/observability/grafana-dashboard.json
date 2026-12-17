@@ -905,7 +905,7 @@
       "type": "timeseries",
       "id": 13,
       "title": "Plan nodes by action",
-      "description": "How plan nodes were satisfied: reuse_exact, reuse_semantic, compute, join or aggregate.",
+      "description": "How plan nodes were satisfied: reuse_exact, reuse_semantic, compute, join, aggregate or compute_unowned (computed here because the server that owns the computation was slow; answered but not stored).",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1242,6 +1242,77 @@
     {
       "type": "timeseries",
       "id": 17,
+      "title": "Computations without ownership",
+      "description": "Plan nodes with action compute_unowned: another server owned the computation and was slow, so this server computed the result itself. The request is answered, but the result is not stored. A sustained rate means duplicated work; look at slow computations and at limits.wait_for_leader_ms.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 38
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(splicecache_nodes_total{job=~\"$job\", instance=~\"$instance\", action=\"compute_unowned\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisPlacement": "auto",
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 18,
       "title": "Model tokens: cached and prompt",
       "description": "Prompt tokens sent to the model engine, and the part of them the engine reported as reused from its prefix cache.",
       "datasource": {
@@ -1250,8 +1321,8 @@
       },
       "gridPos": {
         "h": 8,
-        "w": 12,
-        "x": 0,
+        "w": 8,
+        "x": 8,
         "y": 38
       },
       "targets": [
@@ -1323,7 +1394,7 @@
     },
     {
       "type": "timeseries",
-      "id": 18,
+      "id": 19,
       "title": "Cached token share",
       "description": "Cached prompt tokens divided by prompt tokens.",
       "datasource": {
@@ -1332,8 +1403,8 @@
       },
       "gridPos": {
         "h": 8,
-        "w": 12,
-        "x": 12,
+        "w": 8,
+        "x": 16,
         "y": 38
       },
       "targets": [
@@ -1395,7 +1466,7 @@
     },
     {
       "type": "row",
-      "id": 19,
+      "id": 20,
       "title": "Store",
       "collapsed": false,
       "gridPos": {
@@ -1408,9 +1479,9 @@
     },
     {
       "type": "timeseries",
-      "id": 20,
+      "id": 21,
       "title": "Store errors by operation",
-      "description": "Store operations that failed. Any sustained value needs attention.",
+      "description": "Store operations that failed, by operation. Any sustained value needs attention. The operation \"limits\" means shared tenant limits could not be counted in the store; the server counted on its own for those requests.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1479,7 +1550,7 @@
     },
     {
       "type": "timeseries",
-      "id": 21,
+      "id": 22,
       "title": "Publish refusals by reason",
       "description": "Results that were computed but not stored because a condition no longer held, for example a changed source or a full namespace.",
       "datasource": {
@@ -1550,7 +1621,7 @@
     },
     {
       "type": "timeseries",
-      "id": 22,
+      "id": 23,
       "title": "Entries removed by cause",
       "description": "Entries removed: expired, evicted, invalidated or source_updated.",
       "datasource": {
@@ -1621,7 +1692,7 @@
     },
     {
       "type": "timeseries",
-      "id": 23,
+      "id": 24,
       "title": "Cache bytes",
       "description": "splicecache_cache_bytes is the in-process store (memory storage only). splicecache_local_tier_bytes is the local tier in front of the store server. Each instance exports only the one that applies to it.",
       "datasource": {
@@ -1703,7 +1774,7 @@
     },
     {
       "type": "timeseries",
-      "id": 24,
+      "id": 25,
       "title": "Index vectors and scopes",
       "description": "Vectors in the candidate index and scopes seen, per instance.",
       "datasource": {
@@ -1786,7 +1857,7 @@
     },
     {
       "type": "row",
-      "id": 25,
+      "id": 26,
       "title": "Dependencies and access",
       "collapsed": false,
       "gridPos": {
@@ -1799,7 +1870,7 @@
     },
     {
       "type": "timeseries",
-      "id": 26,
+      "id": 27,
       "title": "Degraded dependencies",
       "description": "Number of dependencies each instance reports as degraded: the store, writes to the store, the embedding service, the model engine. /readyz and \"splicecache-cli doctor\" name them.",
       "datasource": {
@@ -1871,7 +1942,7 @@
     },
     {
       "type": "timeseries",
-      "id": 27,
+      "id": 28,
       "title": "Model and embedding calls",
       "description": "Calls to the model engine and to the embedding service, by kind and outcome.",
       "datasource": {
@@ -1942,7 +2013,7 @@
     },
     {
       "type": "timeseries",
-      "id": 28,
+      "id": 29,
       "title": "Authentication failures",
       "description": "Rejected credentials by interface.",
       "datasource": {
@@ -2013,7 +2084,7 @@
     },
     {
       "type": "timeseries",
-      "id": 29,
+      "id": 30,
       "title": "Uptime",
       "description": "Seconds since each instance started. A drop to zero is a restart.",
       "datasource": {

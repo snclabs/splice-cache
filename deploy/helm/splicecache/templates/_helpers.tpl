@@ -398,6 +398,10 @@ the first problem found.
 {{- if and $serverCfg.admin_tls (or (not $serverCfg.tls_cert_file) (not $serverCfg.tls_key_file)) -}}
 {{- fail "splicecache: config.server.admin_tls needs config.server.tls_cert_file and config.server.tls_key_file (mount the certificate with extraVolumes)." -}}
 {{- end -}}
+{{- $respCfg := $cfg.resp | default dict -}}
+{{- if and $respCfg.tls (or (not $serverCfg.tls_cert_file) (not $serverCfg.tls_key_file)) -}}
+{{- fail "splicecache: config.resp.tls needs config.server.tls_cert_file and config.server.tls_key_file (mount the certificate with extraVolumes)." -}}
+{{- end -}}
 {{- if and .Values.ingress.enabled (empty .Values.ingress.hosts) -}}
 {{- fail "splicecache: ingress.enabled needs at least one entry in ingress.hosts." -}}
 {{- end -}}

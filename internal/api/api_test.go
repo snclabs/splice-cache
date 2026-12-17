@@ -3,8 +3,16 @@ package api
 import (
 	"bufio"
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	crand "crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"io"
+	"math/big"
 	"math/rand"
 	"net"
 	"net/http"
@@ -32,7 +40,9 @@ type harness struct {
 
 const validConfig = "version: 1\nmode: demo\nserver:\n  port: 7410\nobservability:\n  slowlog_ms: 0\n"
 
-func start(t *testing.T) *harness {
+func start(t *testing.T) *harness { return startWith(t, nil) }
+
+func startWith(t *testing.T, mutate func(*config.Config)) *harness {
 	dir := t.TempDir()
 	h := &harness{t: t, admin: NewToken(), reader: NewToken(), other: NewToken(), credFile: filepath.Join(dir, "auth"), cfgFile: filepath.Join(dir, "splicecache.yaml")}
 	creds := CredentialLine("admin", "admin", "acme", "ops", []string{"*"}, h.admin) + "\n" +
@@ -45,6 +55,9 @@ func start(t *testing.T) *harness {
 	cfg.Server.Port, cfg.Server.AdminPort, cfg.Resp.Port, cfg.Resp.Enabled = 0, 0, 0, true
 	cfg.Auth.Required = true
 	cfg.Server.MaxRequestBytes = 4096
+	if mutate != nil {
+		mutate(&cfg)
+	}
 	auth, err := NewAuthn(h.credFile)
 	if err != nil {
 		t.Fatal(err)
@@ -412,3 +425,93 @@ func TestScenarioRequestBodies(t *testing.T) {
 }
 
 func pick2(rng *rand.Rand, list []string) string { return list[rng.Intn(len(list))] }
+
+// RESP2 listener: an idle connection is closed after resources.idle_timeout_s,
+// and connections beyond resources.max_connections are not served.
+func TestRESPIdleTimeoutAndConnectionLimit(t *testing.T) {
+	h := startWith(t, func(c *config.Config) { c.Resources.IdleTimeoutS = 1; c.Resources.MaxConnections = 2 })
+	a, _ := net.Dial("tcp", h.srv.RespAddr)
+	b, _ := net.Dial("tcp", h.srv.RespAddr)
+	defer a.Close()
+	defer b.Close()
+	ping := func(c net.Conn) error {
+		c.SetDeadline(time.Now().Add(time.Second))
+		c.Write(resp.AppendCommand(nil, "PING"))
+		_, err := resp.ReadValue(bufio.NewReader(c), 1024)
+		return err
+	}
+	if ping(a) != nil || ping(b) != nil {
+		t.Fatal("the first two connections were not served")
+	}
+	c, _ := net.Dial("tcp", h.srv.RespAddr)
+	defer c.Close()
+	if ping(c) == nil {
+		t.Error("a connection beyond max_connections was served")
+	}
+	time.Sleep(2500 * time.Millisecond)
+	a.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := a.Read(make([]byte, 1)); err == nil {
+		t.Error("an idle connection was not closed")
+	}
+	d, _ := net.Dial("tcp", h.srv.RespAddr)
+	defer d.Close()
+	if ping(d) != nil {
+		t.Error("a slot freed by an idle close was not reusable")
+	}
+}
+
+// The RESP2 listener over TLS, with the CLI's own trust settings.
+func TestRESPOverTLS(t *testing.T) {
+	certFile, keyFile, pool := selfSigned(t)
+	h := startWith(t, func(c *config.Config) {
+		c.Server.TLSCertFile, c.Server.TLSKeyFile, c.Resp.TLS = certFile, keyFile, true
+	})
+	if h.srv.RespIO != "goroutines+tls" {
+		t.Fatalf("resp io = %s", h.srv.RespIO)
+	}
+	conn, err := tls.Dial("tcp", h.srv.RespAddr, &tls.Config{RootCAs: pool, ServerName: "127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.Write(resp.AppendCommand(nil, "AUTH", h.reader))
+	conn.Write(resp.AppendCommand(nil, "SPLICE.ASK", question, "NAMESPACE", "demo"))
+	rd := bufio.NewReader(conn)
+	resp.ReadValue(rd, 1<<20)
+	v, err := resp.ReadValue(rd, 1<<20)
+	if err != nil || !strings.Contains(v.String(), "30,000") {
+		t.Fatalf("over TLS: %v %v", v, err)
+	}
+	plain, _ := net.Dial("tcp", h.srv.RespAddr)
+	defer plain.Close()
+	plain.SetDeadline(time.Now().Add(time.Second))
+	plain.Write(resp.AppendCommand(nil, "PING"))
+	if v, err := resp.ReadValue(bufio.NewReader(plain), 1024); err == nil && v.String() == "PONG" {
+		t.Error("a plain connection was served by a TLS listener")
+	}
+}
+
+// selfSigned writes a certificate for 127.0.0.1 and returns its files and a
+// pool that trusts it.
+func selfSigned(t *testing.T) (string, string, *x509.CertPool) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), crand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "splicecache test"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	der, err := x509.CreateCertificate(crand.Reader, tpl, tpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, _ := x509.MarshalECPrivateKey(key)
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+	os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
+	os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600)
+	cert, _ := x509.ParseCertificate(der)
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	return certFile, keyFile, pool
+}

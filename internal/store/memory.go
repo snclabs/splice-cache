@@ -66,6 +66,75 @@ type Memory struct {
 	total  atomic.Int64 // bytes held across every scope
 	budget atomic.Int64 // process-wide cap on total; 0 means none
 	onPut  atomic.Uint64
+
+	limitMu sync.Mutex
+	admits  map[string]map[string]int64 // key -> holder -> until
+	buckets map[string]*tokenState
+}
+
+type tokenState struct {
+	tokens float64
+	atMs   int64
+}
+
+// Admit implements Store.
+func (m *Memory) Admit(_ context.Context, key, id string, limit int, untilMs int64) (bool, error) {
+	now := NowMs()
+	m.limitMu.Lock()
+	defer m.limitMu.Unlock()
+	if m.admits == nil {
+		m.admits = map[string]map[string]int64{}
+	}
+	set := m.admits[key]
+	if set == nil {
+		set = map[string]int64{}
+		m.admits[key] = set
+	}
+	for h, until := range set {
+		if until <= now {
+			delete(set, h)
+		}
+	}
+	if _, held := set[id]; !held && len(set) >= limit {
+		return false, nil
+	}
+	set[id] = untilMs
+	return true, nil
+}
+
+// Leave implements Store.
+func (m *Memory) Leave(_ context.Context, key, id string) error {
+	m.limitMu.Lock()
+	defer m.limitMu.Unlock()
+	delete(m.admits[key], id)
+	return nil
+}
+
+// Take implements Store.
+func (m *Memory) Take(_ context.Context, key string, rate, burst float64) (bool, error) {
+	now := NowMs()
+	m.limitMu.Lock()
+	defer m.limitMu.Unlock()
+	if m.buckets == nil {
+		m.buckets = map[string]*tokenState{}
+	}
+	b := m.buckets[key]
+	if b == nil {
+		b = &tokenState{tokens: burst, atMs: now}
+		m.buckets[key] = b
+	}
+	if now > b.atMs {
+		b.tokens += float64(now-b.atMs) * rate / 1000
+		if b.tokens > burst {
+			b.tokens = burst
+		}
+		b.atMs = now
+	}
+	if b.tokens < 1 {
+		return false, nil
+	}
+	b.tokens--
+	return true, nil
 }
 
 // EvictedOnWrite implements WriteEvictions.

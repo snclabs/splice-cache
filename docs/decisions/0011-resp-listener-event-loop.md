@@ -51,7 +51,9 @@ the thread; everything that may wait handed to a goroutine.** Chosen.
 
 Implemented in `internal/api/evloop_linux.go`; selected by
 `resp.event_loop: auto` (default) on Linux. `resp.event_loop: off` selects
-option A.
+option A. So does `resp.tls: true`: the I/O threads read and write plain
+sockets, so a listener served over TLS (with the server certificate) uses
+one goroutine per connection on every platform.
 
 - **I/O threads.** `resp.io_threads` threads, or half the usable CPUs (at
   least 1, at most 16). Each is locked to an OS thread and owns one epoll
@@ -78,9 +80,16 @@ option A.
   thread are gathered in the thread's `Local` and applied to the shared
   counters once per pass over the ready connections, not once per request.
 - **Back-pressure.** If a reply cannot be written at once the thread waits
-  for writability on that connection only. Input beyond
-  `server.max_request_bytes` plus 64 KiB without a complete command closes
-  the connection with an error.
+  for writability on that connection only. A client that keeps sending
+  commands without reading the replies is bounded: once 1 MiB of output is
+  waiting for it (`maxPendingOut`), the thread stops processing its commands,
+  and when the socket will not take more output while that much is waiting,
+  or while complete commands it already sent are still unprocessed, the
+  thread stops reading from it. When the output has drained, the commands
+  that were left over are processed, in order, and reading resumes; no reply
+  is dropped. An incomplete command larger than `server.max_request_bytes`
+  plus 64 KiB closes the connection with an error; complete commands that
+  are merely waiting their turn are not subject to that size check.
 - **Lifecycle.** Idle connections are closed after
   `resources.idle_timeout_s`, checked once a second. Connections beyond
   `resources.max_connections` are closed on accept. On shutdown idle
@@ -134,7 +143,12 @@ Costs:
   handled by hand; mistakes here are the kind that tests exercise poorly.
 - Request ids are taken in blocks per thread and are therefore not ordered
   ([0010](0010-assembled-answer-reuse-and-fast-path.md)).
-- The listener has no TLS.
+- **TLS and the event loop exclude each other.** With `resp.tls` the listener
+  is served by goroutines; the throughput figures above were measured without
+  TLS and do not apply to it. Its throughput was not measured.
+- A client that never reads can hold up to about 1 MiB of replies plus its
+  unprocessed input in server memory per connection, until it reads, is
+  closed for being idle, or disconnects.
 
 ## How it is tested
 
@@ -149,7 +163,13 @@ Costs:
   uses on its read buffer).
 - `internal/core/local_test.go`, `TestLocalFastPathMatchesFullPath`: what the
   thread answers in place equals what the full path answers.
+- `internal/api/evloop_linux_test.go`, `TestRESPBackPressure`: a client that
+  sends without reading is not read from once a bounded amount of output is
+  waiting, and still gets every reply.
+- `internal/api/api_test.go`: `TestRESPIdleTimeoutAndConnectionLimit` (an
+  idle connection is closed after `resources.idle_timeout_s`; connections
+  beyond `resources.max_connections` are not served; a slot freed by an idle
+  close is reusable), `TestRESPOverTLS` (the listener over TLS, with the
+  CLI's own trust settings).
 - `bench/respbench` exercises the listener of a running server under load;
   its results are the table above.
-- Not covered by an automated test in this version: back-pressure on a slow
-  reader, the idle sweep, and behaviour at `resources.max_connections`.

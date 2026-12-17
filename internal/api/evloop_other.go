@@ -20,3 +20,5 @@ func startEventLoops(*Server, net.Listener, int, int) (*evServer, error) {
 }
 
 func (*evServer) stop(context.Context) {}
+
+func (*evServer) peakPendingOut() int64 { return 0 }

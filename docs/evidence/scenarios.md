@@ -30,6 +30,7 @@ go test -count=1 -run TestScenario -v ./internal/...
 | I remote sequences | 500 | 0 | Category C against a real store server. | `TestScenarioSequencesOnRemoteStore` |
 | J configurations | 500 | 0 | A mutated configuration file (values, dropped, duplicated or re-indented lines, unknown keys, tabs, anchors, second documents, truncation). It must load and validate, or be refused with findings; never crash. 32 loaded, 468 refused. | `TestScenarioMutatedConfigurations` |
 | **Total** | **10,000** | **0** | | |
+| K cluster sequences (extra) | 500 | 0 | Category C against a three-node store cluster, then a second server on the same cluster must give the same answer. | `TestScenarioSequencesOnStoreCluster` |
 
 ## The checks can fail
 
@@ -52,6 +53,11 @@ request that missed the store, then became the leader of the computation just
 after another request had stored the same result, would compute it again.
 That window was closed before the run (the leader looks the result up once
 more before computing); the run then found no duplicate computation.
+
+## Under the race detector
+
+The same 10,000 cases (and category K) also ran under Go's race detector
+with no race reported; see [`acceptance.md`](acceptance.md#concurrency-safety).
 
 ## What this does not cover
 

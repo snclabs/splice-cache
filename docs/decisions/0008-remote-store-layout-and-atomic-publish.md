@@ -21,6 +21,8 @@ What the store layer has to guarantee:
 4. Expiry is an absolute point in time that reads do not move.
 5. A result built from other results never outlives them.
 6. Nothing can be read or listed across scopes.
+7. The same layout and the same scripts must work on one store server and on
+   a store cluster that spreads keys over several nodes.
 
 ## Options considered
 
@@ -62,15 +64,39 @@ together. The full table is in
 - blobs with a time limit for conversation state, request records and
   invalidation plans.
 
+Two further keys hold the shared tenant limits
+([0013](0013-resource-limits.md)), each under its own hash tag:
+`<prefix>:{tenant:<keyed digest>}:admit` and `<prefix>:{scope:<id>}:rate`.
+
 The scope id is the output of a keyed hash, so nothing in a key reveals the
 tenant or namespace, and a client of SpliceCache cannot construct another
 scope's prefix.
+
+### One scope, one slot
+
+On a store cluster, keys are assigned to one of 16,384 slots by a checksum of
+the hash tag, and each slot belongs to one node. Because every key of a scope
+carries the same tag, a scope lives on exactly one node, and every operation
+on a scope - a view, a publish with all its bookkeeping, a sweep - is served
+by that node in one step. Different scopes spread over the nodes. The only
+key that is not scoped, the set of known scopes, is a single key and is
+routed by its own name.
+
+The client (`internal/store/remoteconn.go`) computes the slot itself
+(`slotOf`), learns which node owns which slots from the configured server,
+keeps a connection pool per node, and follows the cluster's redirections: a
+permanent one updates the slot table, a temporary one during a migration is
+honoured for that command only, and "try again" answers are retried. A server
+that is not part of a cluster is used as a single node with the same code.
 
 ### Scripts
 
 Each state change is one script, executed atomically by the store server
 (`internal/store/remote.go`). The script is sent by digest and its source
-only when the server does not know it.
+only when the server does not know it. Every script declares one key - the
+scope's key prefix, or the limit key - and builds the other key names from
+it, so all keys it touches share that key's hash tag. That declared key is
+what a cluster routes the script by.
 
 **Publish** checks, in this order, and returns the first failure without
 writing:
@@ -109,7 +135,10 @@ most 50 times per scope and pass, so no single script runs long.
 **Set source**, **bump generation**, **acquire lease**, **renew lease** and
 **release lease** are single read-modify-write steps: revisions and
 generations only grow, a lease is granted with a token larger than any
-before, and renewed or released only by its holder.
+before, and renewed or released only by its holder. **Admit** and **take**
+implement the shared tenant limits: a concurrency slot is granted only while
+fewer than the limit are held, after lapsed holders were dropped; a token is
+taken from a bucket refilled at the configured rate.
 
 ### Reads
 
@@ -138,9 +167,16 @@ Costs:
   two sorted sets, three hashes and one set per source and dependency.
 - **Scripts are code that runs inside the store server.** They must stay
   short and bounded; a mistake there affects every scope on that server.
-- **Key names are passed to the scripts as arguments and built inside them**,
-  and the client talks to a single endpoint. The hash tag keeps a scope
-  together, but operation on a clustered store is not implemented.
+- **A scope cannot be spread.** One scope is one slot and therefore one node:
+  a single very large or very busy scope does not benefit from more nodes.
+- **Scripts build key names from the declared key.** Only the scope prefix is
+  declared; the other keys are derived inside the script. This is correct
+  only because of the shared hash tag, and it relies on the store server
+  allowing a script to touch such keys.
+- **Cluster support is routing and redirection.** The client reads and writes
+  on the nodes that own slots; it does not read from replicas, and a cluster
+  offers database 0 only, so a storage URL that names another database is
+  refused. A redirected operation is tried on at most five hops.
 - **Making room is bounded.** A publish evicts at most 32 entries for bytes
   and 4 for the entry count. A new entry larger than what that would free is
   not stored (`capacity`), and nothing is evicted for it. The
@@ -170,6 +206,13 @@ Costs:
   making room; expired entries not returned and removed by the sweep;
   eviction down to a one-byte budget; generation; paging through a scope.
 - `internal/core/remote_test.go`, `TestRemoteStoreMakesRoomWithinItsBudget`.
+- `internal/store/cluster_test.go`, against a three-node store cluster
+  started by `internal/storetest`: `TestSlotOf` (slot computation),
+  `TestStoreContractOnCluster` (the same contract, with scopes spread over
+  the nodes), `TestClusterRedirectionIsFollowed` (an out-of-date slot table
+  is corrected by the cluster's redirection).
+- `internal/core/remote_test.go`, `TestScenarioSequencesOnStoreCluster`: the
+  sequence scenario with two servers on the cluster.
 - `internal/core/accept_test.go`: `TestExpiryIsAbsolute` (a read does not
   extend an entry), `TestT14CapacityLimits` (in-process store).
 - `internal/core/remote_test.go`, against a real store server:

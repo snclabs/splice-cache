@@ -120,15 +120,25 @@ const semanticPolicy = `# Semantic reuse policy.
 #
 # A stored result found by resemblance is only a candidate. It is reused when
 # its similarity reaches min_similarity AND every answer-changing condition
-# (numbers, negation, time range, subject, aspect, direction) matches.
+# (numbers, negation, time range, subject, aspect, direction, and the other
+# content words) matches.
 #
 # Choose min_similarity on a development set for your embedding model, language
 # and domain, then freeze it here before measuring on evaluation data. Record
 # what it was tuned on so a later change is a decision, not an accident.
+#
+# synonyms: groups of words your domain treats as the same. Each word is
+# rewritten to the first word of its group before comparison, so declared
+# equivalents meet; nothing beyond these groups is assumed. A word may appear
+# in one group only. Changing the groups starts a fresh candidate index.
 version: 1
 min_similarity: 0.82
 top_k: 8
 require_condition_check: true
+synonyms: []
+# synonyms:
+#   - [연결, 접속, connection]
+#   - [길어진, 늘어난, 증가한]
 tuned_on: "not tuned yet - built-in starting value"
 frozen_at: ""
 `

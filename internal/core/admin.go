@@ -447,7 +447,8 @@ func (s *Service) ensureIndex(sc *scopeState) {
 // costs candidates, never correctness.
 func (s *Service) rebuildIndex(ctx context.Context, sc *scopeState, reembed bool) (int, error) {
 	fresh := semantic.NewIndex(0)
-	model := s.embedModel()
+	cfg := s.Config()
+	model, syn := s.embedIdentity(cfg), s.synonymsOf(cfg)
 	cursor, n := "", 0
 	for {
 		entries, next, err := s.Store.Scan(ctx, sc.id, cursor, 200)
@@ -461,7 +462,7 @@ func (s *Service) rebuildIndex(ctx context.Context, sc *scopeState, reembed bool
 			}
 			vec := e.Embedding
 			if (vec == nil || e.EmbModel != model || e.IndexVersion != version.Index) && reembed && s.Embedder != nil {
-				vs, err := s.Embedder.Embed(ctx, []string{e.Text})
+				vs, err := s.Embedder.Embed(ctx, []string{syn.Rewrite(e.Text)})
 				if err != nil {
 					return 0, err
 				}
@@ -470,7 +471,7 @@ func (s *Service) rebuildIndex(ctx context.Context, sc *scopeState, reembed bool
 			if vec == nil || (e.EmbModel != model && !reembed) {
 				continue
 			}
-			fresh.Add(semantic.Partition(sc.id, entryBinding(s, e)), e.Key, e.Text, vec, e.ExpiresMs)
+			fresh.Add(semantic.Partition(sc.id, entryBinding(s, e, model)), e.Key, e.Text, vec, e.ExpiresMs)
 			n++
 		}
 		if next == "" {
@@ -855,7 +856,7 @@ func (s *Service) Doctor(ctx context.Context, p *Principal, strict bool) (map[st
 		"diagnostic_scope": diag, "version": version.Get().Release}, nil
 }
 
-func entryBinding(s *Service, e *store.Entry) string {
+func entryBinding(s *Service, e *store.Entry, identity string) string {
 	// Mirrors run.binding for a stored entry, so a rebuilt index lands in
 	// the same partitions the live path writes to.
 	args := map[string]any{}
@@ -868,5 +869,5 @@ func entryBinding(s *Service, e *store.Entry) string {
 	for _, ref := range e.Sources {
 		srcs = append(srcs, []any{ref.ID, ref.Rev})
 	}
-	return bindingOf(e.Op, e.OpVersion, args, srcs, e.Model, e.Prompt, e.Context, s.embedModel())
+	return bindingOf(e.Op, e.OpVersion, args, srcs, e.Model, e.Prompt, e.Context, identity)
 }

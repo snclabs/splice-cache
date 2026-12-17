@@ -20,19 +20,38 @@ import (
 
 // rclient is a small pooled RESP2 client. It speaks only the commands the
 // store needs.
+//
+// It works against a single store server and against a store cluster that
+// partitions keys into 16384 slots. In a cluster every command is sent to the
+// node that owns the slot of its routing key; all keys of one scope share a
+// hash tag and therefore a slot, so the commands of one operation always go
+// to one node. Redirections from the cluster refresh the slot table.
 type rclient struct {
-	addr     string
+	seed     string
 	user     string
 	pass     string
 	db       int
-	tls      *tls.Config
+	tls      *tls.Config // template; the server name is set per node
 	timeout  time.Duration
 	maxReply int
+	poolSize int
 
-	idle  chan *rconn
-	slots chan struct{}
 	mu    sync.Mutex
 	shut  bool
+	pools map[string]*pool
+
+	topoMu    sync.RWMutex
+	checked   bool // whether the server was asked if it is a cluster
+	cluster   bool
+	slotOwner []string // slot -> node address; nil outside cluster mode
+	refreshMu sync.Mutex
+}
+
+type pool struct {
+	c     *rclient
+	addr  string
+	idle  chan *rconn
+	slots chan struct{}
 }
 
 type rconn struct {
@@ -41,16 +60,18 @@ type rconn struct {
 	buf []byte
 }
 
+const clusterSlots = 16384
+
 func parseStoreURL(raw string) (*rclient, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return nil, fmt.Errorf("storage url: %w", err)
 	}
-	c := &rclient{}
+	c := &rclient{pools: map[string]*pool{}}
 	switch u.Scheme {
 	case "resp":
 	case "resps":
-		c.tls = &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12}
+		c.tls = &tls.Config{MinVersion: tls.VersionTLS12}
 	default:
 		return nil, fmt.Errorf("storage url: scheme must be resp or resps (TLS), got %q", u.Scheme)
 	}
@@ -61,7 +82,7 @@ func parseStoreURL(raw string) (*rclient, error) {
 	if port == "" {
 		port = "6379"
 	}
-	c.addr = net.JoinHostPort(host, port)
+	c.seed = net.JoinHostPort(host, port)
 	if u.User != nil {
 		c.user = u.User.Username()
 		c.pass, _ = u.User.Password()
@@ -74,14 +95,50 @@ func parseStoreURL(raw string) (*rclient, error) {
 	return c, nil
 }
 
-func (c *rclient) dial(ctx context.Context) (*rconn, error) {
+// slotOf computes the cluster slot of a key: CRC16 (XMODEM) of the hash tag
+// between the first "{" and the next "}", or of the whole key without one.
+func slotOf(key string) int {
+	if s := strings.IndexByte(key, '{'); s >= 0 {
+		if e := strings.IndexByte(key[s+1:], '}'); e > 0 {
+			key = key[s+1 : s+1+e]
+		}
+	}
+	var crc uint16
+	for i := 0; i < len(key); i++ {
+		crc ^= uint16(key[i]) << 8
+		for b := 0; b < 8; b++ {
+			if crc&0x8000 != 0 {
+				crc = crc<<1 ^ 0x1021
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+	return int(crc) % clusterSlots
+}
+
+func (c *rclient) pool(addr string) *pool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.pools[addr]
+	if p == nil {
+		p = &pool{c: c, addr: addr, idle: make(chan *rconn, c.poolSize), slots: make(chan struct{}, c.poolSize)}
+		c.pools[addr] = p
+	}
+	return p
+}
+
+func (p *pool) dial(ctx context.Context) (*rconn, error) {
+	c := p.c
 	d := net.Dialer{Timeout: c.timeout * 4}
 	var nc net.Conn
 	var err error
 	if c.tls != nil {
-		nc, err = (&tls.Dialer{NetDialer: &d, Config: c.tls}).DialContext(ctx, "tcp", c.addr)
+		cfg := c.tls.Clone()
+		cfg.ServerName, _, _ = net.SplitHostPort(p.addr)
+		nc, err = (&tls.Dialer{NetDialer: &d, Config: cfg}).DialContext(ctx, "tcp", p.addr)
 	} else {
-		nc, err = d.DialContext(ctx, "tcp", c.addr)
+		nc, err = d.DialContext(ctx, "tcp", p.addr)
 	}
 	if err != nil {
 		return nil, err
@@ -139,19 +196,19 @@ func (c *rclient) exchange(rc *rconn, deadline time.Time, cmds [][]any) ([]resp.
 	return out, nil
 }
 
-func (c *rclient) get(ctx context.Context) (*rconn, error) {
+func (p *pool) get(ctx context.Context) (*rconn, error) {
 	select {
-	case rc := <-c.idle:
+	case rc := <-p.idle:
 		return rc, nil
 	default:
 	}
 	select {
-	case rc := <-c.idle:
+	case rc := <-p.idle:
 		return rc, nil
-	case c.slots <- struct{}{}:
-		rc, err := c.dial(ctx)
+	case p.slots <- struct{}{}:
+		rc, err := p.dial(ctx)
 		if err != nil {
-			<-c.slots
+			<-p.slots
 			return nil, err
 		}
 		return rc, nil
@@ -160,62 +217,212 @@ func (c *rclient) get(ctx context.Context) (*rconn, error) {
 	}
 }
 
-func (c *rclient) put(rc *rconn, healthy bool) {
+func (p *pool) put(rc *rconn, healthy bool) {
 	if !healthy {
 		rc.c.Close()
-		<-c.slots
+		<-p.slots
 		return
 	}
-	c.mu.Lock()
-	shut := c.shut
-	c.mu.Unlock()
+	p.c.mu.Lock()
+	shut := p.c.shut
+	p.c.mu.Unlock()
 	if shut {
 		rc.c.Close()
-		<-c.slots
+		<-p.slots
 		return
 	}
 	select {
-	case c.idle <- rc:
+	case p.idle <- rc:
 	default:
 		rc.c.Close()
-		<-c.slots
+		<-p.slots
 	}
 }
 
-// pipeline sends commands in one write and reads their replies in order.
-func (c *rclient) pipeline(ctx context.Context, cmds [][]any) ([]resp.Value, error) {
+// send runs one batch on one node, retrying once on a fresh connection when
+// a pooled one turned out to be closed.
+func (c *rclient) send(ctx context.Context, addr string, deadline time.Time, cmds [][]any) ([]resp.Value, error) {
+	p := c.pool(addr)
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		rc, err := p.get(ctx)
+		if err != nil {
+			return nil, err
+		}
+		vals, err := c.exchange(rc, deadline, cmds)
+		if err == nil {
+			p.put(rc, true)
+			return vals, nil
+		}
+		p.put(rc, false)
+		lastErr = err
+		var ne net.Error
+		if (errors.As(err, &ne) && ne.Timeout()) || ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+// discover asks the seed server whether it is part of a cluster and, if so,
+// which node owns which slots.
+func (c *rclient) discover(ctx context.Context) error {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	addrs := []string{c.seed}
+	c.topoMu.RLock()
+	for _, a := range c.slotOwner {
+		if a != "" && a != addrs[len(addrs)-1] {
+			addrs = append(addrs, a)
+			if len(addrs) > 8 {
+				break
+			}
+		}
+	}
+	c.topoMu.RUnlock()
+	var lastErr error
+	for _, addr := range addrs {
+		vals, err := c.send(ctx, addr, time.Now().Add(c.timeout*4), [][]any{{"CLUSTER", "SLOTS"}})
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		v := vals[0]
+		if v.Kind == resp.Error {
+			// Not a cluster: a single server owns every key.
+			c.topoMu.Lock()
+			c.checked, c.cluster, c.slotOwner = true, false, nil
+			c.topoMu.Unlock()
+			return nil
+		}
+		owner := make([]string, clusterSlots)
+		host, _, _ := net.SplitHostPort(addr)
+		for _, rng := range v.Arr {
+			if len(rng.Arr) < 3 || len(rng.Arr[2].Arr) < 2 {
+				continue
+			}
+			from, _ := rng.Arr[0].AsInt()
+			to, _ := rng.Arr[1].AsInt()
+			nodeHost, port := rng.Arr[2].Arr[0].String(), rng.Arr[2].Arr[1].String()
+			if nodeHost == "" || nodeHost == "?" {
+				nodeHost = host
+			}
+			a := net.JoinHostPort(nodeHost, port)
+			for s := from; s <= to && s < clusterSlots; s++ {
+				owner[s] = a
+			}
+		}
+		if c.db != 0 {
+			return fmt.Errorf("store: a store cluster has database 0 only; remove the database number from the storage URL")
+		}
+		c.topoMu.Lock()
+		c.checked, c.cluster, c.slotOwner = true, true, owner
+		c.topoMu.Unlock()
+		return nil
+	}
+	return lastErr
+}
+
+func (c *rclient) addrFor(route string) string {
+	c.topoMu.RLock()
+	defer c.topoMu.RUnlock()
+	if !c.cluster || route == "" {
+		return c.seed
+	}
+	if a := c.slotOwner[slotOf(route)]; a != "" {
+		return a
+	}
+	return c.seed
+}
+
+// redirect reads a MOVED or ASK reply.
+func redirect(v resp.Value) (kind, addr string, slot int) {
+	if v.Kind != resp.Error {
+		return "", "", 0
+	}
+	f := strings.Fields(string(v.Str))
+	if len(f) != 3 || (f[0] != "MOVED" && f[0] != "ASK") {
+		return "", "", 0
+	}
+	slot, _ = strconv.Atoi(f[1])
+	return f[0], f[2], slot
+}
+
+// pipeline sends commands in one write to the node that owns route and reads
+// their replies in order. route is any key of the operation; "" means any node.
+func (c *rclient) pipeline(ctx context.Context, route string, cmds [][]any) ([]resp.Value, error) {
 	deadline := time.Now().Add(c.timeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
-	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
-		rc, err := c.get(ctx)
+	c.topoMu.RLock()
+	checked := c.checked
+	c.topoMu.RUnlock()
+	if !checked {
+		if err := c.discover(ctx); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		}
+	}
+	addr := c.addrFor(route)
+	asking := false
+	for hop := 0; hop < 5; hop++ {
+		batch := cmds
+		if asking {
+			batch = make([][]any, 0, 2*len(cmds))
+			for _, cmd := range cmds {
+				batch = append(batch, []any{"ASKING"}, cmd)
+			}
+		}
+		vals, err := c.send(ctx, addr, deadline, batch)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 		}
-		vals, err := c.exchange(rc, deadline, cmds)
-		if err == nil {
-			c.put(rc, true)
+		if asking {
+			out := make([]resp.Value, 0, len(cmds))
+			for i := 1; i < len(vals); i += 2 {
+				out = append(out, vals[i])
+			}
+			vals = out
+		}
+		kind, target, slot := "", "", 0
+		for _, v := range vals {
+			if k, a, s := redirect(v); k != "" {
+				kind, target, slot = k, a, s
+				break
+			}
+			if v.Kind == resp.Error && (strings.HasPrefix(string(v.Str), "TRYAGAIN") || strings.HasPrefix(string(v.Str), "CLUSTERDOWN")) {
+				kind = "retry"
+				break
+			}
+		}
+		switch kind {
+		case "":
 			return vals, nil
-		}
-		c.put(rc, false)
-		lastErr = err
-		// A pooled connection may have been closed by the server while idle;
-		// one retry on a fresh connection covers that. A timeout is not retried.
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
-			break
-		}
-		if ctx.Err() != nil {
-			break
+		case "MOVED":
+			// The slot has a new owner: remember it, and refresh the whole
+			// table in the background in case more slots moved.
+			c.topoMu.Lock()
+			if c.slotOwner != nil && slot >= 0 && slot < clusterSlots {
+				c.slotOwner[slot] = target
+			}
+			c.topoMu.Unlock()
+			go c.discover(context.Background())
+			addr, asking = target, false
+		case "ASK":
+			addr, asking = target, true
+		default:
+			select {
+			case <-time.After(50 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, fmt.Errorf("%w: %v", ErrUnavailable, ctx.Err())
+			}
 		}
 	}
-	return nil, fmt.Errorf("%w: %v", ErrUnavailable, lastErr)
+	return nil, fmt.Errorf("%w: too many cluster redirections", ErrUnavailable)
 }
 
-func (c *rclient) do(ctx context.Context, args ...any) (resp.Value, error) {
-	vals, err := c.pipeline(ctx, [][]any{args})
+func (c *rclient) do(ctx context.Context, route string, args ...any) (resp.Value, error) {
+	vals, err := c.pipeline(ctx, route, [][]any{args})
 	if err != nil {
 		return resp.Value{}, err
 	}
@@ -242,16 +449,18 @@ func newScript(src string) *script {
 }
 
 // eval runs a script by digest and sends its source only when the server
-// does not know it yet.
-func (c *rclient) eval(ctx context.Context, s *script, args ...any) (resp.Value, error) {
-	cmd := append([]any{"EVALSHA", s.sha, 0}, args...)
-	vals, err := c.pipeline(ctx, [][]any{cmd})
+// does not know it yet. route is declared as the script's one key, which is
+// how a cluster knows where to run it; the scripts only touch keys that share
+// its hash tag.
+func (c *rclient) eval(ctx context.Context, route string, s *script, args ...any) (resp.Value, error) {
+	cmd := append([]any{"EVALSHA", s.sha, 1, route}, args...)
+	vals, err := c.pipeline(ctx, route, [][]any{cmd})
 	if err != nil {
 		return resp.Value{}, err
 	}
 	if vals[0].Kind == resp.Error && strings.HasPrefix(string(vals[0].Str), "NOSCRIPT") {
 		cmd[0], cmd[1] = "EVAL", s.src
-		if vals, err = c.pipeline(ctx, [][]any{cmd}); err != nil {
+		if vals, err = c.pipeline(ctx, route, [][]any{cmd}); err != nil {
 			return resp.Value{}, err
 		}
 	}
@@ -261,17 +470,31 @@ func (c *rclient) eval(ctx context.Context, s *script, args ...any) (resp.Value,
 	return vals[0], nil
 }
 
+// Cluster reports whether the store is a cluster, once known.
+func (c *rclient) isCluster() bool {
+	c.topoMu.RLock()
+	defer c.topoMu.RUnlock()
+	return c.cluster
+}
+
 func (c *rclient) close() {
 	c.mu.Lock()
 	c.shut = true
+	pools := make([]*pool, 0, len(c.pools))
+	for _, p := range c.pools {
+		pools = append(pools, p)
+	}
 	c.mu.Unlock()
-	for {
-		select {
-		case rc := <-c.idle:
-			rc.c.Close()
-			<-c.slots
-		default:
-			return
+	for _, p := range pools {
+		for {
+			select {
+			case rc := <-p.idle:
+				rc.c.Close()
+				<-p.slots
+				continue
+			default:
+			}
+			break
 		}
 	}
 }

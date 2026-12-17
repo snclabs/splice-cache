@@ -146,6 +146,8 @@ type run struct {
 	start    time.Time
 	deadline time.Time
 	timed    bool // record per-stage timings (any request that does more than a local lookup)
+	modelRev string
+	modelOK  bool // the model build is identified; model-bound results may be reused and stored
 	memo     *hitMemo
 	progress func(event string, data any)
 	cfg      *config.Config
@@ -287,7 +289,22 @@ func (r *run) do(ctx context.Context) (*Response, *Error) {
 		if burst < rate {
 			burst = rate
 		}
-		if !sc.bucket.take(float64(rate), float64(burst), r.start) {
+		allowed := false
+		shared := s.sharedLimits(cfg)
+		if shared {
+			ok, err := s.Store.Take(ctx, "scope:"+sc.id, float64(rate), float64(burst))
+			if err != nil {
+				// The store cannot count right now: count here rather than refuse.
+				s.Metrics.StoreErrors.With(`op="limits"`).Add(1)
+				shared = false
+			} else {
+				allowed = ok
+			}
+		}
+		if !shared {
+			allowed = sc.bucket.take(float64(rate), float64(burst), r.start)
+		}
+		if !allowed {
 			return nil, errf(429, "RATE_LIMITED", true, "request rate limit reached for this namespace")
 		}
 	}
@@ -493,7 +510,10 @@ func (r *run) keyFor(ctx context.Context, i int, depDigests []string) string {
 	cn := &r.c.nodes[i]
 	model, prompt := "", ""
 	if r.s.modelBound(cn.op) {
-		model, prompt = r.s.modelRevision(ctx), r.cfg.Inference.PromptRevision
+		if !r.modelOK {
+			return "" // not cacheable while the model build is unknown
+		}
+		model, prompt = r.modelRev, r.cfg.Inference.PromptRevision
 	}
 	var kctx any
 	if r.req.ContextRef != "" && cn.op.Name == "llm_answer" {
@@ -514,13 +534,13 @@ func (r *run) binding(ctx context.Context, i int) string {
 	}
 	model, prompt := "", ""
 	if r.s.modelBound(cn.op) {
-		model, prompt = r.s.modelRevision(ctx), r.cfg.Inference.PromptRevision
+		model, prompt = r.modelRev, r.cfg.Inference.PromptRevision
 	}
 	srcs := make([]any, 0, len(cn.src))
 	for _, ref := range r.sourceRefs(cn) {
 		srcs = append(srcs, []any{ref.ID, ref.Rev})
 	}
-	return bindingOf(cn.op.Name, cn.op.Version, args, srcs, model, prompt, canon.Fold(r.req.ContextRef), r.s.embedModel())
+	return bindingOf(cn.op.Name, cn.op.Version, args, srcs, model, prompt, canon.Fold(r.req.ContextRef), r.s.embedIdentity(r.cfg))
 }
 
 func bindingOf(op string, opVersion int, args map[string]any, srcs []any, model, prompt, contextRef, embedModel string) string {
@@ -623,8 +643,13 @@ func (r *run) execute(ctx context.Context) *Error {
 
 	// Leaf keys depend only on the plan and the revisions just read.
 	model, prompt := "", ""
+	r.modelRev, r.modelOK = s.modelRevision(ctx)
 	if s.Engine != nil {
-		model, prompt = s.modelRevision(ctx), r.cfg.Inference.PromptRevision
+		model, prompt = r.modelRev, r.cfg.Inference.PromptRevision
+		if !r.modelOK {
+			model = "?" // never equal to an identified build
+			r.addNote("the model build could not be identified; results that depend on the model were neither reused nor stored")
+		}
 	}
 	km := c.keys.Load()
 	if km == nil || km.model != model || km.prompt != prompt || !sameRevs(km.revs, rows) {
@@ -697,7 +722,7 @@ func (r *run) execute(ctx context.Context) *Error {
 			continue
 		}
 		leaves = append(leaves, i)
-		if s.cacheable(cn.op) {
+		if r.keys[i] != "" {
 			r.cacheInfo.Eligible++
 		}
 	}
@@ -860,10 +885,48 @@ func (r *run) verifyReused(ctx context.Context, leaves []int) *Error {
 	return nil
 }
 
+// addNote attaches an explanation to the response, once.
+func (r *run) addNote(note string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, n := range r.notes {
+		if n == note {
+			return
+		}
+	}
+	r.notes = append(r.notes, note)
+}
+
 // gate bounds how much computation runs at once, per server and per tenant.
 func (r *run) gate(ctx context.Context) (func(), *Error) {
 	s, cfg := r.s, r.cfg
-	if lim := int64(cfg.Limits.TenantConcurrent); lim > 0 {
+	if lim := cfg.Limits.TenantConcurrent; lim > 0 && s.sharedLimits(cfg) {
+		// Counted in the store: the allowance is shared by every server.
+		key := s.tenantKey(r.p.Tenant)
+		ok, err := s.Store.Admit(ctx, key, r.id, lim, r.deadline.UnixMilli())
+		switch {
+		case err != nil:
+			s.Metrics.StoreErrors.With(`op="limits"`).Add(1) // fall back to this server's count below
+		case !ok:
+			return nil, errf(429, "TENANT_BUSY", true, "this tenant already runs %d computations", lim)
+		default:
+			leave := func() { s.Store.Leave(context.WithoutCancel(ctx), key, r.id) }
+			release, e := r.gateServer(ctx, 0)
+			if e != nil {
+				leave()
+				return nil, e
+			}
+			return func() { release(); leave() }, nil
+		}
+	}
+	return r.gateServer(ctx, cfg.Limits.TenantConcurrent)
+}
+
+// gateServer applies this server's own limits: the tenant allowance when it
+// is counted per server (tenantLimit > 0), and the server-wide slots.
+func (r *run) gateServer(ctx context.Context, tenantLimit int) (func(), *Error) {
+	s, cfg := r.s, r.cfg
+	if lim := int64(tenantLimit); lim > 0 {
 		if r.sc.tenantInFlight.Add(1) > lim {
 			r.sc.tenantInFlight.Add(-1)
 			return nil, errf(429, "TENANT_BUSY", true, "this tenant already runs %d computations", lim)
@@ -904,7 +967,7 @@ func (r *run) semantic(ctx context.Context, misses []int) []int {
 	var idx []int
 	var texts []string
 	for _, i := range misses {
-		if cn := &r.c.nodes[i]; cn.op.Semantic && cn.semText != "" {
+		if cn := &r.c.nodes[i]; cn.op.Semantic && cn.semText != "" && r.keys[i] != "" {
 			idx = append(idx, i)
 			texts = append(texts, cn.semText)
 		}
@@ -913,8 +976,15 @@ func (r *run) semantic(ctx context.Context, misses []int) []int {
 		return misses
 	}
 	s.ensureIndex(sc)
+	// Declared synonyms are written out the same way before embedding and
+	// before the condition check, so equivalent wordings meet.
+	syn := s.synonymsOf(cfg)
+	rewritten := make([]string, len(texts))
+	for k, t := range texts {
+		rewritten[k] = syn.Rewrite(t)
+	}
 	ectx, cancel := context.WithTimeout(ctx, time.Duration(cfg.Semantic.TimeoutMs)*time.Millisecond)
-	vecs, err := s.Embedder.Embed(ectx, texts)
+	vecs, err := s.Embedder.Embed(ectx, rewritten)
 	cancel()
 	r.work.EmbeddingCalls++
 	if err != nil || len(vecs) != len(texts) {
@@ -936,14 +1006,14 @@ func (r *run) semantic(ctx context.Context, misses []int) []int {
 		if len(hits) == 0 {
 			continue
 		}
-		want := verify.Extract(texts[k])
+		want := verify.Extract(rewritten[k])
 		for _, h := range hits {
 			reject := func(reason string) {
 				r.reports[i].Rejected = append(r.reports[i].Rejected, Rejection{Reason: reason, Similarity: round3(h.Score), Entry: h.Key})
 				s.Metrics.ReuseRejected.With(`reason="` + reason + `"`).Add(1)
 			}
 			if cfg.Semantic.RequireConditionCheck {
-				if ok, why := verify.Compatible(want, verify.Extract(h.Text)); !ok {
+				if ok, why := verify.Compatible(want, verify.Extract(syn.Rewrite(h.Text))); !ok {
 					reject(why)
 					continue
 				}
@@ -1117,6 +1187,7 @@ func (r *run) computeLeaf(ctx context.Context, i int) *Error {
 	}()
 
 	cond := store.Cond{Epoch: r.epoch, MaxBytes: cfg.Storage.MaxNamespaceBytes, MaxEntries: cfg.Resources.MaxEntriesPerNamespace}
+	unowned := false
 	for _, si := range cn.src {
 		id := r.c.sourceIDs[si]
 		var rev int64
@@ -1141,6 +1212,7 @@ func (r *run) computeLeaf(ctx context.Context, i int) *Error {
 		lease := time.Duration(cfg.Storage.LeaseTTLMs) * time.Millisecond
 		deadline := time.Now().Add(time.Duration(cfg.Limits.WaitForLeaderMs) * time.Millisecond)
 		wait := 15 * time.Millisecond
+	acquire:
 		for {
 			token, held, err := s.Store.Acquire(ctx, sc.id, key, s.owner, lease)
 			if err != nil {
@@ -1153,7 +1225,10 @@ func (r *run) computeLeaf(ctx context.Context, i int) *Error {
 				cond.Owner, cond.Token = s.owner, token
 				// A computation may outlast the lease: keep renewing it for
 				// as long as this server is alive and working on it.
+				// Renewal stops once the computation has run as long as any
+				// request may run: a stuck owner cannot hold others off for longer.
 				stop := make(chan struct{})
+				holdUntil := time.Now().Add(time.Duration(cfg.Server.RequestTimeoutMs) * time.Millisecond)
 				go func() {
 					t := time.NewTicker(lease / 3)
 					defer t.Stop()
@@ -1162,7 +1237,7 @@ func (r *run) computeLeaf(ctx context.Context, i int) *Error {
 						case <-stop:
 							return
 						case <-t.C:
-							if s.Hooks.Frozen != nil && s.Hooks.Frozen() {
+							if (s.Hooks.Frozen != nil && s.Hooks.Frozen()) || time.Now().After(holdUntil) {
 								return
 							}
 							rctx, cancel := context.WithTimeout(context.Background(), lease/3)
@@ -1181,8 +1256,12 @@ func (r *run) computeLeaf(ctx context.Context, i int) *Error {
 				break
 			}
 			if time.Now().After(deadline) {
-				failure = errf(503, "LEADER_TIMEOUT", true, "another server is computing this result and did not finish in time")
-				return failure
+				// Another server owns the computation and is slow. Rather than
+				// fail, compute here; the result is answered but not stored,
+				// so the owner's result is the only one written.
+				unowned = true
+				s.Metrics.Nodes.With(`action="compute_unowned"`).Add(1)
+				break acquire
 			}
 			select {
 			case <-time.After(wait):
@@ -1200,7 +1279,7 @@ func (r *run) computeLeaf(ctx context.Context, i int) *Error {
 			}
 		}
 		// Re-check after taking ownership: the previous owner may have just published.
-		if r.mode != "refresh" {
+		if !unowned && r.mode != "refresh" {
 			if got, err := s.Store.Get(ctx, sc.id, []string{key}); err == nil && got[0] != nil && got[0].Epoch == r.epoch {
 				entry = got[0]
 				set(&entry.Value, entry, "join", "other_server", nil)
@@ -1223,10 +1302,10 @@ func (r *run) computeLeaf(ctx context.Context, i int) *Error {
 		CostNs: int64(time.Since(began)), State: store.StateReady,
 	}
 	if s.modelBound(cn.op) {
-		entry.Model, entry.Prompt = s.modelRevision(ctx), cfg.Inference.PromptRevision
+		entry.Model, entry.Prompt = r.modelRev, cfg.Inference.PromptRevision
 	}
 	if r.vecs != nil && r.vecs[i] != nil {
-		entry.Embedding, entry.EmbModel, entry.IndexVersion = r.vecs[i], s.embedModel(), version.Index
+		entry.Embedding, entry.EmbModel, entry.IndexVersion = r.vecs[i], s.embedIdentity(cfg), version.Index
 	}
 	if r.req.ContextRef != "" && cn.op.Name == "llm_answer" {
 		entry.Context = canon.Fold(r.req.ContextRef)
@@ -1234,6 +1313,9 @@ func (r *run) computeLeaf(ctx context.Context, i int) *Error {
 	entry.Size = estimateSize(entry)
 	stored := false
 	switch {
+	case unowned:
+		set(&entry.Value, entry, "compute", "owner_slow", &stored)
+		return nil
 	case entry.Size > cfg.Storage.MaxEntryBytes:
 		s.Metrics.PublishRefused.With(`reason="too_large"`).Add(1)
 	case ctx.Err() != nil:
@@ -1293,7 +1375,6 @@ func (r *run) aggregate(ctx context.Context, i int, useCache bool) *Error {
 	}
 	// A model-written synthesis is itself a cacheable result, keyed by the
 	// content of what it was built from.
-	r.cacheInfo.Eligible++
 	digests := make([]string, len(deps))
 	for k, d := range deps {
 		digests[k] = d.Digest()
@@ -1303,6 +1384,14 @@ func (r *run) aggregate(ctx context.Context, i int, useCache bool) *Error {
 	}
 	key := r.keyFor(ctx, i, digests)
 	r.keys[i] = key
+	if key == "" {
+		if r.mode == "only" {
+			return errf(409, "CACHE_INCOMPLETE", false, "the combined answer cannot be cached while the model build is unknown, and cache=only forbids generating it")
+		}
+		useCache = false
+	} else {
+		r.cacheInfo.Eligible++
+	}
 	if useCache {
 		if got, err := s.getEntries(ctx, r.sc, []string{key}); err == nil && got[0] != nil && got[0].Epoch == r.epoch {
 			r.reuse(i, got[0], "exact", 0)
@@ -1321,12 +1410,12 @@ func (r *run) aggregate(ctx context.Context, i int, useCache bool) *Error {
 	rep.Action = "compute"
 	r.cacheInfo.Computed++
 	stored := false
-	if r.mode != "bypass" && !r.storeDown && ctx.Err() == nil {
+	if key != "" && r.mode != "bypass" && !r.storeDown && ctx.Err() == nil {
 		now := store.NowMs()
 		entry := &store.Entry{Key: key, Namespace: r.sc.namespace, Op: cn.op.Name, OpVersion: cn.op.Version, SchemaVersion: version.DataSchema,
 			PolicyVersion: version.Policy, Label: cn.n.Label, Args: cn.n.Args, Value: *v, ValueDigest: v.Digest(), CreatedMs: now,
 			ExpiresMs: now + r.ttl(cn.op).Milliseconds(), Epoch: r.epoch, CostNs: int64(time.Since(began)), State: store.StateReady,
-			Model: s.modelRevision(ctx), Prompt: r.cfg.Inference.PromptRevision}
+			Model: r.modelRev, Prompt: r.cfg.Inference.PromptRevision}
 		complete := true
 		for k, d := range cn.deps {
 			if r.ents[d] == nil || r.keys[d] == "" {
@@ -1495,7 +1584,7 @@ func (r *run) finish(resp *Response, e *Error) {
 	}
 	s.requestCounter(r.iface, status).Add(1)
 	s.Metrics.Duration.Observe(elapsed)
-	sample := ops.Sample{Duration: elapsed, Failed: e != nil && e.Status >= 500,
+	sample := ops.Sample{Duration: elapsed, Failed: e != nil, ServerError: e != nil && e.Status >= 500,
 		Eligible: r.cacheInfo.Eligible, Reused: r.cacheInfo.Reused, Computed: r.cacheInfo.Computed, Join: r.cacheInfo.Joined}
 	s.Global.Record(r.start, sample)
 	if r.sc != nil {

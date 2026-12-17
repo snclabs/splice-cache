@@ -22,6 +22,9 @@ spec:
       targetPort: http
       protocol: TCP
     {{- if (.Values.config.resp | default dict).enabled }}
+    {{- if (.Values.config.resp | default dict).tls }}
+    # config.resp.tls is on: this port carries TLS.
+    {{- end }}
     - name: resp
       port: {{ .Values.service.respPort }}
       targetPort: resp

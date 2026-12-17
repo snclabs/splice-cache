@@ -1,18 +1,21 @@
 --- PASS: TestT02SameAnswerOnEveryInterface (0.01s)
 --- PASS: TestHTTPErrorsAreStructured (0.54s)
---- PASS: TestT15StreamingReloadAndShutdown (0.01s)
+--- PASS: TestT15StreamingReloadAndShutdown (0.00s)
 --- PASS: TestPortConflictIsExplained (0.00s)
-    api_test.go:411: EVIDENCE scenario H request bodies: 500 cases, 0 failures
---- PASS: TestScenarioRequestBodies (0.61s)
+    api_test.go:424: EVIDENCE scenario H request bodies: 500 cases, 0 failures
+--- PASS: TestScenarioRequestBodies (0.60s)
+--- PASS: TestRESPIdleTimeoutAndConnectionLimit (2.50s)
+--- PASS: TestRESPOverTLS (0.01s)
+--- PASS: TestRESPBackPressure (2.20s)
 PASS
-ok  	github.com/snclabs/splice-cache/internal/api	1.175s
+ok  	github.com/snclabs/splice-cache/internal/api	5.874s
 --- PASS: TestEncodingSeparatesWhatMustDiffer (0.00s)
 --- PASS: TestEncodingIgnoresWhatMustNotMatter (0.00s)
 --- PASS: TestFold (0.00s)
 --- PASS: TestFinalConsonant (0.00s)
 --- PASS: TestMACDependsOnSecretAndValue (0.00s)
 PASS
-ok  	github.com/snclabs/splice-cache/internal/canon	0.002s
+ok  	github.com/snclabs/splice-cache/internal/canon	0.004s
 --- PASS: TestDefaultsAreDemo (0.00s)
 --- PASS: TestPrecedence (0.00s)
 --- PASS: TestForeignVariablesAreIgnored (0.00s)
@@ -23,9 +26,11 @@ ok  	github.com/snclabs/splice-cache/internal/canon	0.002s
 --- PASS: TestSecretFiles (0.00s)
 --- PASS: TestSemanticPolicyFile (0.00s)
     config_test.go:286: EVIDENCE scenario J configurations: 500 cases (32 loaded, 468 refused with findings), 0 failures
---- PASS: TestScenarioMutatedConfigurations (0.01s)
+--- PASS: TestScenarioMutatedConfigurations (0.02s)
+--- PASS: TestSynonymsInPolicyFile (0.00s)
+--- PASS: TestReloadAppliesSynonyms (0.00s)
 PASS
-ok  	github.com/snclabs/splice-cache/internal/config	0.014s
+ok  	github.com/snclabs/splice-cache/internal/config	0.027s
 --- PASS: TestT05ConditionVariants (0.00s)
 --- PASS: TestFollowUpInheritsConfirmedConditionsOnly (0.00s)
 --- PASS: TestT07CoupledDiscountAndRowLevelInvalidation (0.00s)
@@ -45,40 +50,62 @@ ok  	github.com/snclabs/splice-cache/internal/config	0.014s
 --- PASS: TestUnverifiableEvidenceIsNeverStored (0.00s)
 --- PASS: TestModelPlanIsValidatedAgainstTheQuestion (0.00s)
 --- PASS: TestDoctorReportsWhatItObserved (0.00s)
+--- PASS: TestUnidentifiedModelBuildIsNeverCached (0.00s)
+--- PASS: TestStatisticsCountClientAndServerErrors (0.00s)
+--- PASS: TestServerQueueLimit (0.00s)
+--- PASS: TestTenantConcurrencyOnOneServer (0.00s)
+--- PASS: TestNamespaceLimit (0.00s)
+--- PASS: TestDeclaredSynonymsAllowEquivalentWording (0.00s)
 --- PASS: TestLocalFastPathMatchesFullPath (0.00s)
 --- PASS: TestSampledVerificationCatchesAWrongStoredResult (0.00s)
 --- PASS: TestSimilarWordingWithAnotherSubjectIsNotReused (0.00s)
 --- PASS: TestJoinerSurvivesACancelledLeader (0.02s)
 --- PASS: TestSamplingRateHoldsAcrossBothPaths (0.00s)
 --- PASS: TestT09RestartKeepsValidEntries (2.65s)
-    remote_test.go:185: EVIDENCE crash loss: 0 of 30 entries written more than 1.5 s before the kill were lost; 0 of 30 written in the last moments were lost
---- PASS: TestT09CrashLossIsReported (1.61s)
+    remote_test.go:186: EVIDENCE crash loss: 0 of 30 entries written more than 1.5 s before the kill were lost; 0 of 30 written in the last moments were lost
+--- PASS: TestT09CrashLossIsReported (1.64s)
 --- PASS: TestT10TwoServersComputeOnce (0.27s)
-    remote_test.go:247: EVIDENCE takeover after owner failure: 475ms (lease 400 ms)
+    remote_test.go:248: EVIDENCE takeover after owner failure: 473ms (lease 400 ms)
 --- PASS: TestT10OwnerFailureIsTakenOver (0.51s)
 --- PASS: TestRemoteStoreSharedAcrossServers (0.04s)
---- PASS: TestStoreOutageIsDegradedNotWrong (0.15s)
-    remote_test.go:345: EVIDENCE restore time (copy + replay of a small data set): 35ms
+--- PASS: TestStoreOutageIsDegradedNotWrong (0.14s)
+    remote_test.go:346: EVIDENCE restore time (copy + replay of a small data set): 35ms
 --- PASS: TestT14RestoreDoesNotResurrectInvalidatedEntries (1.67s)
 --- PASS: TestLeaseIsRenewedDuringALongComputation (0.94s)
 --- PASS: TestRemoteStoreMakesRoomWithinItsBudget (0.05s)
     scenarios_test.go:489: EVIDENCE scenario I remote sequences: 500 cases, 0 failures
---- PASS: TestScenarioSequencesOnRemoteStore (0.28s)
+--- PASS: TestScenarioSequencesOnRemoteStore (0.22s)
+--- PASS: TestSlowOwnerDoesNotFailOthers (2.01s)
+    scenarios_test.go:489: EVIDENCE scenario K cluster sequences: 500 cases, 0 failures
+--- PASS: TestScenarioSequencesOnStoreCluster (2.36s)
+--- PASS: TestTenantLimitsAreSharedAcrossServers (0.04s)
+--- PASS: TestReadConsistency (0.40s)
 --- PASS: TestT03PartialReuseAcrossRequests (0.00s)
 --- PASS: TestAssembledAnswerIsReusedOnlyWhileItsEntriesStand (0.00s)
     scenarios_test.go:489: EVIDENCE scenario A answers: 3000 cases, 0 failures
---- PASS: TestScenarioAnswersMatchTheOracle (0.26s)
+--- PASS: TestScenarioAnswersMatchTheOracle (0.25s)
     scenarios_test.go:489: EVIDENCE scenario B clarifications: 1000 cases, 0 failures
 --- PASS: TestScenarioClarificationsStoreNothing (0.01s)
     scenarios_test.go:489: EVIDENCE scenario C sequences: 2000 cases, 0 failures
---- PASS: TestScenarioSequencesStayCorrect (0.10s)
+--- PASS: TestScenarioSequencesStayCorrect (0.09s)
     scenarios_test.go:489: EVIDENCE scenario D concurrency: 1000 cases, 0 failures
---- PASS: TestScenarioConcurrencyComputesEachResultOnce (0.04s)
+--- PASS: TestScenarioConcurrencyComputesEachResultOnce (0.03s)
     scenarios_test.go:489: EVIDENCE scenario E isolation: 500 cases, 0 failures
---- PASS: TestScenarioTenantsStayIsolated (0.03s)
---- PASS: TestScenarioHarnessCatchesWrongAnswers (0.09s)
+--- PASS: TestScenarioTenantsStayIsolated (0.04s)
+--- PASS: TestScenarioHarnessCatchesWrongAnswers (0.08s)
 PASS
-ok  	github.com/snclabs/splice-cache/internal/core	8.847s
+ok  	github.com/snclabs/splice-cache/internal/core	13.592s
+--- PASS: TestContainerMemoryDetection (0.00s)
+    --- PASS: TestContainerMemoryDetection/container,_unified_hierarchy (0.00s)
+    --- PASS: TestContainerMemoryDetection/container,_older_hierarchy (0.00s)
+    --- PASS: TestContainerMemoryDetection/no_limit (0.00s)
+    --- PASS: TestContainerMemoryDetection/effectively_unlimited (0.00s)
+    --- PASS: TestContainerMemoryDetection/service_in_a_nested_group (0.00s)
+    --- PASS: TestContainerMemoryDetection/the_tightest_limit_on_the_path_wins (0.00s)
+    --- PASS: TestContainerMemoryDetection/nothing_readable (0.00s)
+--- PASS: TestApplyResources (0.00s)
+PASS
+ok  	github.com/snclabs/splice-cache/internal/ops	0.005s
 --- PASS: TestScenarioPlans (0.00s)
 --- PASS: TestClarifications (0.00s)
 --- PASS: TestSingleEntityTotalIsNotShared (0.00s)
@@ -86,7 +113,7 @@ ok  	github.com/snclabs/splice-cache/internal/core	8.847s
 --- PASS: TestOutsideTheRules (0.00s)
 --- PASS: TestDocPlan (0.00s)
 PASS
-ok  	github.com/snclabs/splice-cache/internal/planner	0.003s
+ok  	github.com/snclabs/splice-cache/internal/planner	0.007s
     fuzz_test.go:92: EVIDENCE scenario G wire inputs: 1000 cases, 0 failures
 --- PASS: TestScenarioWireInputs (0.01s)
 --- PASS: TestCommandRoundTrip (0.00s)
@@ -95,24 +122,31 @@ ok  	github.com/snclabs/splice-cache/internal/planner	0.003s
 --- PASS: TestLimitsAndMalformedInput (0.00s)
 --- PASS: TestReadValue (0.00s)
 PASS
-ok  	github.com/snclabs/splice-cache/internal/resp	0.007s
+ok  	github.com/snclabs/splice-cache/internal/resp	0.011s
 --- PASS: TestInitProducesAValidDeployment (0.00s)
 --- PASS: TestInitKeepsExistingFiles (0.00s)
---- PASS: TestCheckCompose (0.00s)
+--- PASS: TestCheckCompose (0.01s)
 --- PASS: TestCheckFullProfileNeedsAnEngineImageAndModels (0.00s)
 --- PASS: TestHostLayoutAndLocalCheck (0.00s)
 --- PASS: TestTokenCommand (0.00s)
 --- PASS: TestInterpolate (0.00s)
 PASS
-ok  	github.com/snclabs/splice-cache/internal/scaffold	0.009s
---- PASS: TestStoreContract (1.09s)
-    --- PASS: TestStoreContract/memory (0.54s)
-    --- PASS: TestStoreContract/remote (0.55s)
+ok  	github.com/snclabs/splice-cache/internal/scaffold	0.020s
+--- PASS: TestSlotOf (0.00s)
+--- PASS: TestStoreContractOnCluster (4.10s)
+--- PASS: TestClusterRedirectionIsFollowed (2.07s)
+--- PASS: TestStoreContract (4.00s)
+    --- PASS: TestStoreContract/memory (1.99s)
+    --- PASS: TestStoreContract/remote (2.00s)
 PASS
-ok  	github.com/snclabs/splice-cache/internal/store	1.099s
+ok  	github.com/snclabs/splice-cache/internal/store	10.182s
+--- PASS: TestSynonymsRewrite (0.00s)
+--- PASS: TestSignatureConditions (0.00s)
+PASS
+ok  	github.com/snclabs/splice-cache/internal/verify	0.004s
 --- PASS: TestParse (0.00s)
 --- PASS: TestParseRejectsWhatItDoesNotSupport (0.00s)
 --- PASS: TestEmptyDocument (0.00s)
 --- PASS: TestOnlyOneDocument (0.00s)
 PASS
-ok  	github.com/snclabs/splice-cache/internal/yamlite	0.003s
+ok  	github.com/snclabs/splice-cache/internal/yamlite	0.004s

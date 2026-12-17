@@ -20,8 +20,9 @@ info:
     TLS (`server.tls_cert_file`, `server.tls_key_file`) applies to the API
     listener. The diagnostics listener is plain HTTP unless
     `server.admin_tls: true`, which serves it with the same certificate; it
-    should not be reachable from public networks either way. A third, optional listener speaks
-    RESP2; it is described in `api/README.md`.
+    should not be reachable from public networks either way. A third,
+    optional listener speaks RESP2 (plain, or over TLS with `resp.tls`); it
+    is described in `api/README.md`.
 
     ## Authentication and roles
 
@@ -102,8 +103,8 @@ info:
     | 422 | `AMOUNT_OVERFLOW` | no | the amount cannot be represented |
     | 422 | `CANNOT_COMBINE` | no | results cannot be combined (for example different currencies) |
     | 422 | `CONFIG_INVALID` | no | configuration on disk is invalid; the running one was kept |
-    | 429 | `RATE_LIMITED` | yes | `limits.tenant_rate_per_s` reached for this namespace |
-    | 429 | `TENANT_BUSY` | yes | `limits.tenant_concurrent` computations already run for the tenant |
+    | 429 | `RATE_LIMITED` | yes | `limits.tenant_rate_per_s` reached for this namespace (counted per server or shared through the store, see `limits.enforcement`) |
+    | 429 | `TENANT_BUSY` | yes | `limits.tenant_concurrent` computations already run for the tenant (counted per server or shared through the store, see `limits.enforcement`) |
     | 429 | `SERVER_BUSY` | yes | the computation queue (`limits.queue_limit`) is full |
     | 429 | `NAMESPACE_LIMIT` | no | the server already tracks `resources.max_namespaces` scopes |
     | 500 | `VERIFICATION_FAILED` | no | a computed result failed validation and was discarded (never stored, never returned) |
@@ -114,7 +115,6 @@ info:
     | 500 | `INTERNAL` | yes | a handler failed unexpectedly |
     | 503 | `STORE_UNAVAILABLE` | yes | the result store is unreachable |
     | 503 | `ENGINE_UNAVAILABLE` | yes | the model engine did not answer |
-    | 503 | `LEADER_TIMEOUT` | yes | another server owns the computation and did not finish within `limits.wait_for_leader_ms` |
     | 503 | `SHUTTING_DOWN` | yes | the server is draining |
     | 503 | `INDEX_REBUILD_FAILED` | yes | the index rebuild failed; the previous index was left in place |
     | 504 | `DEADLINE_EXCEEDED` | yes | the request ran out of time |
@@ -203,8 +203,8 @@ paths:
                   summary: "A, first question on an empty cache: both results computed and stored"
                   description: "Request: `서울에서 Alpha와 Beta를 한 대씩 각각 100시간 쓰면 각각 얼마고 합계는?` with `explain: true`."
                   value:
-                    request_id: req_9866ab7c1
-                    trace_id: req_9866ab7c1
+                    request_id: req_cb6ac7411
+                    trace_id: req_cb6ac7411
                     answer: Alpha 10,000원, Beta 20,000원이며 합계는 30,000원입니다.
                     data:
                       currency: KRW
@@ -253,13 +253,13 @@ paths:
                       - n1
                       - n2
                       action: aggregate
-                    elapsed_ms: 0.189
+                    elapsed_ms: 0.187
                 B_partial:
                   summary: "B, asked after A: the Alpha result is reused, Gamma is computed"
                   description: "Request: `서울 기준 감마랑 알파를 한 대씩 100시간 돌리면 어느 쪽이 얼마나 비싸?` with `explain: true`. The wording of the Alpha part differs from A; the key is the same."
                   value:
-                    request_id: req_9866ab7c2
-                    trace_id: req_9866ab7c2
+                    request_id: req_cb6ac7412
+                    trace_id: req_cb6ac7412
                     answer: Gamma가 Alpha보다 20,000원 더 비쌉니다.
                     data:
                       currency: KRW
@@ -297,7 +297,7 @@ paths:
                       action: reuse
                       reason: exact
                       source: demo/alpha/v1
-                      entry_id: 19574089dc95b3ca147e35bf996ed64c5be3d505e90b20a7bc6b6647c7a55327
+                      entry_id: 8cbdae2041bdea4b4909800cf09de5beff3ce2b9f811730af19baa7eccc46518
                     - id: out
                       label: difference
                       op: higher_and_delta
@@ -305,13 +305,13 @@ paths:
                       - n1
                       - n2
                       action: aggregate
-                    elapsed_ms: 0.174
+                    elapsed_ms: 0.144
                 C_full:
                   summary: "C, asked after A and B: both results reused, only the sum is produced"
                   description: "Request: `서울에서 Beta 한 대와 Gamma 한 대를 각각 100시간 쓴 총액은?` with `explain: true`."
                   value:
-                    request_id: req_9866ab7c3
-                    trace_id: req_9866ab7c3
+                    request_id: req_cb6ac7413
+                    trace_id: req_cb6ac7413
                     answer: 합계는 50,000원입니다.
                     data:
                       currency: KRW
@@ -345,14 +345,14 @@ paths:
                       action: reuse
                       reason: exact
                       source: demo/beta/v1
-                      entry_id: 6321b3573714026b8b004a4580f328c6fb56b18ef7b853c67b9850c7bda30130
+                      entry_id: 5f042bcd616231ad9d4fb525fdfd855055793ecdfa6f2301133d1e1cf6a5f159
                     - id: n2
                       label: Gamma
                       op: service_cost
                       action: reuse
                       reason: exact
                       source: demo/gamma/v1
-                      entry_id: 4c951315a5f1db68b1d4ec8a226f8796b1069ad6256421ff134894fc0affffa8
+                      entry_id: 30ea42b54881505deafdaf980c643a6488ca788a4d056f2d675823b1b10c0cc8
                     - id: out
                       label: total
                       op: sum
@@ -360,12 +360,12 @@ paths:
                       - n1
                       - n2
                       action: aggregate
-                    elapsed_ms: 0.08
+                    elapsed_ms: 0.084
                 C_repeated:
                   summary: "C asked again, without explain: the assembled answer is reused after its entries were checked again"
                   value:
-                    request_id: req_9866ab7c4
-                    trace_id: req_9866ab7c4
+                    request_id: req_cb6ac7414
+                    trace_id: req_cb6ac7414
                     answer: 합계는 50,000원입니다.
                     data:
                       currency: KRW
@@ -393,13 +393,13 @@ paths:
                     model_cache:
                       status: unsupported
                       cached_tokens: null
-                    elapsed_ms: 0.008
+                    elapsed_ms: 0.009
                 similar_reused:
                   summary: "A re-worded document question reuses a stored result found by similarity"
                   description: "Captured on a demo server started with `semantic.min_similarity` set to 0.55. Stored first: `doc:ops-note-1 에서 Alpha 연결 대기가 길어진 원인을 알려줘`. Request: `doc:ops-note-1 에서 Alpha 연결 대기 시간이 길어진 원인 알려줘` with `explain: true`."
                   value:
-                    request_id: req_80832ae82
-                    trace_id: req_80832ae82
+                    request_id: req_2836fc2e2
+                    trace_id: req_2836fc2e2
                     answer: '운영 노트 1: "원인은 Alpha 연결 풀의 최대 연결 수가 50으로 설정되어 연결 대기가 길어진 것이다." [ops-note-1#1]'
                     data:
                       documents:
@@ -434,7 +434,7 @@ paths:
                       action: reuse
                       reason: semantic
                       source: demo/ops-note-1/v1
-                      entry_id: b83e5e1561bd71ea9fec6bb1e4c91d9c7b0d24ae41b50925aaebdbd1fdfef8fb
+                      entry_id: 68ef1b01122305543b50b4ce0ca111b2a5f99e1230f0a100ffc32a2e10cfb52f
                       similarity: 0.712
                     - id: out
                       label: summary
@@ -442,13 +442,13 @@ paths:
                       depends_on:
                       - n1
                       action: aggregate
-                    elapsed_ms: 0.128
+                    elapsed_ms: 0.109
                 similar_rejected:
                   summary: "A similar candidate is rejected because it answers another aspect"
                   description: "Same server and stored result as the previous example. Request: `doc:ops-note-1 에서 Alpha 연결 대기가 길어진 영향을 알려줘` with `explain: true`. The candidate (about the cause) is listed under `rejected`; the result is computed."
                   value:
-                    request_id: req_80832ae83
-                    trace_id: req_80832ae83
+                    request_id: req_2836fc2e3
+                    trace_id: req_2836fc2e3
                     answer: '운영 노트 1: "영향으로 주문 완료율이 18분 동안 7% 낮아졌다." [ops-note-1#3]'
                     data:
                       documents:
@@ -487,20 +487,20 @@ paths:
                       rejected:
                       - reason: aspect_differs
                         similarity: 0.81
-                        entry_id: b83e5e1561bd71ea9fec6bb1e4c91d9c7b0d24ae41b50925aaebdbd1fdfef8fb
+                        entry_id: 68ef1b01122305543b50b4ce0ca111b2a5f99e1230f0a100ffc32a2e10cfb52f
                     - id: out
                       label: summary
                       op: evidence_compare
                       depends_on:
                       - n1
                       action: aggregate
-                    elapsed_ms: 0.187
+                    elapsed_ms: 0.117
                 similar_rejected_wording:
                   summary: "A similar candidate about another subject is rejected (default settings)"
                   description: "Captured on a demo server with default settings. Stored first: `doc:ops-note-1 에서 주문 서비스 응답이 느려진 원인을 알려줘`. Request: `doc:ops-note-1 에서 결제 서비스 응답이 느려진 원인을 알려줘` with `explain: true`. The content words differ, so the candidate is rejected with `wording_differs`."
                   value:
-                    request_id: req_9866ab7c12
-                    trace_id: req_9866ab7c12
+                    request_id: req_cb6ac74112
+                    trace_id: req_cb6ac74112
                     answer: '운영 노트 1: "원인은 Alpha 연결 풀의 최대 연결 수가 50으로 설정되어 연결 대기가 길어진 것이다." [ops-note-1#1]'
                     data:
                       documents:
@@ -539,14 +539,63 @@ paths:
                       rejected:
                       - reason: wording_differs
                         similarity: 0.829
-                        entry_id: c0b16ed10255e0a7655dd2bfc5f3105817a4f8bda6128c363201ee7c6e307e91
+                        entry_id: 9befa9041dd60795d32149c5e787f70f8addf941dbab72254cb5befb673459d1
                     - id: out
                       label: summary
                       op: evidence_compare
                       depends_on:
                       - n1
                       action: aggregate
-                    elapsed_ms: 0.113
+                    elapsed_ms: 0.116
+                similar_reused_with_declared_synonyms:
+                  summary: "A re-wording with other words is reused when the words are declared synonyms"
+                  description: "Captured on a demo server with default threshold and a policy file (`semantic.policy_file`) declaring the synonym groups `[연결, 접속]` and `[길어진, 늘어난]`. Stored first: `doc:ops-note-1 에서 Alpha 연결 대기가 길어진 원인을 알려줘`. Request: `doc:ops-note-1 에서 Alpha 접속 대기가 늘어난 원인을 알려줘` with `explain: true`. After rewriting, both texts are the same, hence similarity 1. Without the declaration the same request is rejected with `wording_differs`."
+                  value:
+                    request_id: req_b47c75682
+                    trace_id: req_b47c75682
+                    answer: '운영 노트 1: "원인은 Alpha 연결 풀의 최대 연결 수가 50으로 설정되어 연결 대기가 길어진 것이다." [ops-note-1#1]'
+                    data:
+                      documents:
+                      - doc: ops-note-1
+                        label: 운영 노트 1
+                        quotes:
+                        - index: 1
+                          text: 원인은 Alpha 연결 풀의 최대 연결 수가 50으로 설정되어 연결 대기가 길어진 것이다.
+                        rev: 1
+                      topic: alpha 접속 대기가 늘어난 원인을
+                    cache:
+                      status: full
+                      mode: normal
+                      eligible: 1
+                      reused: 1
+                      computed: 0
+                      joined: 0
+                    work:
+                      planner_calls: 0
+                      leaf_executions: 0
+                      aggregate_ops: 1
+                      llm_calls: 0
+                      embedding_calls: 1
+                      replans: 0
+                    model_cache:
+                      status: unsupported
+                      cached_tokens: null
+                    nodes:
+                    - id: n1
+                      label: 운영 노트 1
+                      op: doc_evidence
+                      action: reuse
+                      reason: semantic
+                      source: demo/ops-note-1/v1
+                      entry_id: ad569374962c7c8c490c1511e9bade2b5e34162fd4ef0961c8397e4303b4e3d5
+                      similarity: 1
+                    - id: out
+                      label: summary
+                      op: evidence_compare
+                      depends_on:
+                      - n1
+                      action: aggregate
+                    elapsed_ms: 0.076
             text/event-stream:
               schema:
                 type: string
@@ -557,24 +606,24 @@ paths:
                   description: "Request: `서울에서 Beta 한 대는 100시간, Alpha 한 대는 150시간 쓴 합계는?` with `stream: true`, asked after A."
                   value: |
                     event: accepted
-                    data: {"request_id":"req_9866ab7c7"}
+                    data: {"request_id":"req_cb6ac7417"}
 
                     event: planned
-                    data: {"nodes":3,"planner":"rules","request_id":"req_9866ab7c7"}
+                    data: {"nodes":3,"planner":"rules","request_id":"req_cb6ac7417"}
 
                     event: progress
                     data: {"action":"compute","node":"n2"}
 
                     event: final
-                    data: {"request_id":"req_9866ab7c7","trace_id":"req_9866ab7c7","answer":"합계는 35,000원입니다.","data":{"currency":"KRW","items":[{"amount":20000,"label":"Beta"},{"amount":15000,"label":"Alpha"}],"total":35000},"cache":{"status":"partial","mode":"normal","eligible":2,"reused":1,"computed":1,"joined":0},"work":{"planner_calls":0,"leaf_executions":1,"aggregate_ops":1,"llm_calls":0,"embedding_calls":0,"replans":0},"model_cache":{"status":"unsupported","cached_tokens":null},"elapsed_ms":0.234}
+                    data: {"request_id":"req_cb6ac7417","trace_id":"req_cb6ac7417","answer":"합계는 35,000원입니다.","data":{"currency":"KRW","items":[{"amount":20000,"label":"Beta"},{"amount":15000,"label":"Alpha"}],"total":35000},"cache":{"status":"partial","mode":"normal","eligible":2,"reused":1,"computed":1,"joined":0},"work":{"planner_calls":0,"leaf_executions":1,"aggregate_ops":1,"llm_calls":0,"embedding_calls":0,"replans":0},"model_cache":{"status":"unsupported","cached_tokens":null},"elapsed_ms":0.204}
                 clarification:
                   summary: A question that needs clarification ends with an error event
                   value: |
                     event: accepted
-                    data: {"request_id":"req_9866ab7c8"}
+                    data: {"request_id":"req_cb6ac7418"}
 
                     event: error
-                    data: {"error":{"code":"NEEDS_CLARIFICATION","message":"the question is missing a condition the answer depends on","request_id":"req_9866ab7c8","trace_id":"req_9866ab7c8","retryable":false,"hint":"SHARED_QUANTITY","missing_fields":["minutes"],"question":"\"100시간\"이 대상 전체를 합친 값으로 읽힙니다. 대상별로 얼마씩인지 알려주세요."}}
+                    data: {"error":{"code":"NEEDS_CLARIFICATION","message":"the question is missing a condition the answer depends on","request_id":"req_cb6ac7418","trace_id":"req_cb6ac7418","retryable":false,"hint":"SHARED_QUANTITY","missing_fields":["minutes"],"question":"\"100시간\"이 대상 전체를 합친 값으로 읽힙니다. 대상별로 얼마씩인지 알려주세요."}}
         '400':
           $ref: '#/components/responses/Error'
         '401':
@@ -603,8 +652,8 @@ paths:
                     error:
                       code: NEEDS_CLARIFICATION
                       message: the question is missing a condition the answer depends on
-                      request_id: req_9866ab7c5
-                      trace_id: req_9866ab7c5
+                      request_id: req_cb6ac7415
+                      trace_id: req_cb6ac7415
                       retryable: false
                       hint: SHARED_QUANTITY
                       missing_fields:
@@ -616,8 +665,8 @@ paths:
                     error:
                       code: UNSUPPORTED_QUERY
                       message: no built-in rule covers this question and no model engine is configured
-                      request_id: req_9866ab7ca
-                      trace_id: req_9866ab7ca
+                      request_id: req_cb6ac741a
+                      trace_id: req_cb6ac741a
                       retryable: false
                       hint: ask about catalog services (region, count, duration) or registered documents, or configure inference.engine
         '429':
@@ -668,8 +717,8 @@ paths:
                 plan_A:
                   summary: Plan of question A
                   value:
-                    request_id: req_9866ab7c6
-                    trace_id: req_9866ab7c6
+                    request_id: req_cb6ac7416
+                    trace_id: req_cb6ac7416
                     answer: ''
                     cache:
                       status: bypass
@@ -817,9 +866,9 @@ paths:
                 full:
                   summary: Record of request C
                   value:
-                    request_id: req_9866ab7c3
-                    trace_id: req_9866ab7c3
-                    time: '2026-12-16T19:34:21.188584598Z'
+                    request_id: req_cb6ac7413
+                    trace_id: req_cb6ac7413
+                    time: '2026-12-17T00:03:29.81689359Z'
                     interface: http
                     query_sha256: 935b4978e808eb03
                     planner: rules
@@ -848,14 +897,14 @@ paths:
                       action: reuse
                       reason: exact
                       source: demo/beta/v1
-                      entry_id: 6321b3573714026b8b004a4580f328c6fb56b18ef7b853c67b9850c7bda30130
+                      entry_id: 5f042bcd616231ad9d4fb525fdfd855055793ecdfa6f2301133d1e1cf6a5f159
                     - id: n2
                       label: Gamma
                       op: service_cost
                       action: reuse
                       reason: exact
                       source: demo/gamma/v1
-                      entry_id: 4c951315a5f1db68b1d4ec8a226f8796b1069ad6256421ff134894fc0affffa8
+                      entry_id: 30ea42b54881505deafdaf980c643a6488ca788a4d056f2d675823b1b10c0cc8
                     - id: out
                       label: total
                       op: sum
@@ -863,7 +912,7 @@ paths:
                       - n1
                       - n2
                       action: aggregate
-                    elapsed_ms: 0.132
+                    elapsed_ms: 0.137
         '400':
           $ref: '#/components/responses/Error'
         '401':
@@ -905,7 +954,7 @@ paths:
                 reader:
                   summary: As seen by a reader
                   value:
-                    entry_id: 6321b3573714026b8b004a4580f328c6fb56b18ef7b853c67b9850c7bda30130
+                    entry_id: 5f042bcd616231ad9d4fb525fdfd855055793ecdfa6f2301133d1e1cf6a5f159
                     namespace: demo
                     op: service_cost
                     op_version: 1
@@ -919,9 +968,9 @@ paths:
                     - id: price/seoul/beta
                       rev: 1
                     state: ready
-                    created: '2026-12-16T19:34:21.136Z'
-                    expires: '2026-12-16T20:34:21.136Z'
-                    ttl_ms: 3599751
+                    created: '2026-12-17T00:03:29.764Z'
+                    expires: '2026-12-17T01:03:29.764Z'
+                    ttl_ms: 3599749
                     generation: 1
                     current: true
                     size_bytes: 470
@@ -932,7 +981,7 @@ paths:
                 admin:
                   summary: As seen by an admin (with the stored value)
                   value:
-                    entry_id: 6321b3573714026b8b004a4580f328c6fb56b18ef7b853c67b9850c7bda30130
+                    entry_id: 5f042bcd616231ad9d4fb525fdfd855055793ecdfa6f2301133d1e1cf6a5f159
                     namespace: demo
                     op: service_cost
                     op_version: 1
@@ -946,9 +995,9 @@ paths:
                     - id: price/seoul/beta
                       rev: 1
                     state: ready
-                    created: '2026-12-16T19:34:21.136Z'
-                    expires: '2026-12-16T20:34:21.136Z'
-                    ttl_ms: 3599744
+                    created: '2026-12-17T00:03:29.764Z'
+                    expires: '2026-12-17T01:03:29.764Z'
+                    ttl_ms: 3599741
                     generation: 1
                     current: true
                     size_bytes: 470
@@ -1080,8 +1129,9 @@ paths:
       description: |
         `namespace` is always present. `server` (whole process) is added for
         operators and admins. Windowed figures cover at most the last 15
-        minutes in 10-second steps. `errors` counts requests that failed with
-        a 5xx status; refusals such as 422 are requests, not errors.
+        minutes in 10-second steps. `errors` counts every refused or failed
+        request, including refusals such as 422; `server_errors` counts the
+        part that failed with a 5xx status.
       parameters:
         - $ref: '#/components/parameters/namespace'
         - name: window
@@ -1112,35 +1162,39 @@ paths:
                       since_start:
                         window_s: 0
                         requests: 8
-                        errors: 0
-                        error_rate: 0
+                        errors: 2
+                        error_rate: 0.25
+                        server_errors: 0
+                        server_error_rate: 0
                         requests_per_second: 0
                         eligible_nodes: 10
                         reused_nodes: 6
                         computed_nodes: 4
                         joined_nodes: 0
                         node_reuse_rate: 0.6
-                        p50_ms: 0.072
+                        p50_ms: 0.096
                         p95_ms: 0.288
                         p99_ms: 0.288
-                        mean_ms: 0.102751875
+                        mean_ms: 0.098904875
                       stored_bytes: 1886
                       stored_entries: 4
                       window:
                         window_s: 300
                         requests: 8
-                        errors: 0
-                        error_rate: 0
+                        errors: 2
+                        error_rate: 0.25
+                        server_errors: 0
+                        server_error_rate: 0
                         requests_per_second: 0.027
                         eligible_nodes: 10
                         reused_nodes: 6
                         computed_nodes: 4
                         joined_nodes: 0
                         node_reuse_rate: 0.6
-                        p50_ms: 0.072
+                        p50_ms: 0.096
                         p95_ms: 0.288
                         p99_ms: 0.288
-                        mean_ms: 0.102751875
+                        mean_ms: 0.098904875
         '400':
           $ref: '#/components/responses/Error'
         '401':
@@ -1402,7 +1456,7 @@ paths:
               examples:
                 one_source:
                   value:
-                    plan_id: inv_9866ab7c117
+                    plan_id: inv_cb6ac741117
                     namespace: demo
                     source: price/seoul/alpha
                     source_revision: 1
@@ -1410,21 +1464,21 @@ paths:
                     affected_entries: 2
                     affected_truncated: false
                     sample_entries:
-                    - 19574089dc95b3ca147e35bf996ed64c5be3d505e90b20a7bc6b6647c7a55327
-                    - 81fe585ce8140d19dbe7389013a24f2531c3979480a396853e06dce968c0165e
-                    expires: '2026-12-16T19:36:21.824561898Z'
+                    - 4e87812c071fa492fec9a6006e7eaa3c5281043b3a262a2ef5ec970156e1e658
+                    - 8cbdae2041bdea4b4909800cf09de5beff3ce2b9f811730af19baa7eccc46518
+                    expires: '2026-12-17T00:05:30.461378007Z'
                     created_by: local-admin
                     scope_wide: 'no'
                 whole_namespace:
                   value:
-                    plan_id: inv_9866ab7c118
+                    plan_id: inv_cb6ac741118
                     namespace: demo
                     source: '*'
                     source_revision: 0
                     generation: 1
                     affected_entries: 8
                     affected_truncated: false
-                    expires: '2026-12-16T19:36:21.890706728Z'
+                    expires: '2026-12-17T00:05:30.52104942Z'
                     created_by: local-admin
                     scope_wide: 'yes'
         '400':
@@ -1474,7 +1528,7 @@ paths:
             examples:
               apply:
                 value:
-                  plan_id: inv_9866ab7c117
+                  plan_id: inv_cb6ac741117
       responses:
         '200':
           description: What was done.
@@ -1502,7 +1556,7 @@ paths:
                 one_source:
                   value:
                     namespace: demo
-                    plan_id: inv_9866ab7c117
+                    plan_id: inv_cb6ac741117
                     removed_entries: 2
                     source: price/seoul/alpha
                     source_revision: 2
@@ -1750,7 +1804,7 @@ paths:
                       status: SKIP
                       detail: no engine configured
                       required: false
-                    diagnostic_scope: diag-9866ab7c119
+                    diagnostic_scope: diag-cb6ac741119
                     mode: demo
                     ok: true
                     strict: false
@@ -1850,8 +1904,11 @@ paths:
         Otherwise the reloadable keys that differ are applied and listed in
         `applied`; differing keys that need a restart are listed in
         `restart_required` and left alone. The semantic policy file
-        (`semantic.policy_file`), when configured, is applied again; a policy
-        file that cannot be applied counts as an invalid configuration. The
+        (`semantic.policy_file`), when configured, is applied again; a
+        changed list of declared synonyms is applied and reported in
+        `applied` as `semantic.synonyms`. A policy file that cannot be
+        applied, including one with an invalid synonym list, counts as an
+        invalid configuration. The
         credentials file is re-read; a credential that was removed or changed
         stops working, including for requests in flight. No request body.
 
@@ -1861,7 +1918,8 @@ paths:
         `planner.max_replans`, `semantic.top_k`, `semantic.min_similarity`,
         `limits.queue_limit`,
         `limits.tenant_concurrent`, `limits.tenant_rate_per_s`,
-        `limits.tenant_burst`, `limits.max_query_bytes`, `limits.leaf_retries`,
+        `limits.tenant_burst`, `limits.enforcement`, `limits.max_query_bytes`,
+        `limits.leaf_retries`,
         `limits.wait_for_leader_ms`, `observability.log_raw_queries`,
         `observability.slowlog_ms`, `observability.trace_ttl_s`,
         `observability.verify_sample_rate`, `server.request_timeout_ms`,
@@ -2021,8 +2079,8 @@ components:
                 error:
                   code: CACHE_INCOMPLETE
                   message: 1 of 1 results are not cached and cache=only forbids computing them
-                  request_id: req_9866ab7c9
-                  trace_id: req_9866ab7c9
+                  request_id: req_cb6ac7419
+                  trace_id: req_cb6ac7419
                   retryable: false
             bad_json:
               value:
@@ -2222,12 +2280,17 @@ components:
         reason:
           type: string
           description: |
-            For `reuse`: `exact` or `semantic`. For `join`: `in_flight` (same
-            process) or `other_server`. For `compute`: why the lookup did not
+            For `reuse`: `exact` or `semantic`. For `join`: `in_flight` (a
+            computation running in the same process), `just_stored` (stored by
+            a concurrent request between this request's lookup and its turn to
+            compute) or `other_server`. For `compute`: why the lookup did not
             serve it: `no_entry`, `generation_changed`, `bypass`, `refresh`,
-            `store_unavailable`, or `verification_mismatch` (a sampled
+            `store_unavailable`, `verification_mismatch` (a sampled
             re-verification found that the reused value differs from a fresh
-            computation; the fresh value is used).
+            computation; the fresh value is used), or `owner_slow` (another
+            server owns the computation and did not finish within
+            `limits.wait_for_leader_ms`; this request computed the result
+            itself and did not store it).
         source:
           type: string
           description: '`<namespace>/<source name>/v<revision>` of the source the node read.'
@@ -2372,7 +2435,7 @@ components:
             type: string
         notes:
           type: array
-          description: Remarks, for example that a model-written plan was discarded.
+          description: Remarks, for example that a model-written plan was discarded, or that the model build could not be identified and results that depend on the model were neither reused nor stored.
           items:
             type: string
         degraded:
@@ -2438,7 +2501,6 @@ components:
             - INTERNAL
             - STORE_UNAVAILABLE
             - ENGINE_UNAVAILABLE
-            - LEADER_TIMEOUT
             - SHUTTING_DOWN
             - INDEX_REBUILD_FAILED
             - DEADLINE_EXCEEDED
@@ -2733,7 +2795,7 @@ components:
     Summary:
       type: object
       description: A span of traffic. Ratios and percentiles with nothing to compute from are null, not zero.
-      required: [window_s, requests, errors, error_rate, requests_per_second, eligible_nodes, reused_nodes, computed_nodes, joined_nodes, node_reuse_rate, p50_ms, p95_ms, p99_ms, mean_ms]
+      required: [window_s, requests, errors, error_rate, server_errors, server_error_rate, requests_per_second, eligible_nodes, reused_nodes, computed_nodes, joined_nodes, node_reuse_rate, p50_ms, p95_ms, p99_ms, mean_ms]
       properties:
         window_s:
           type: integer
@@ -2742,9 +2804,16 @@ components:
           type: integer
         errors:
           type: integer
-          description: Requests that failed with a 5xx status.
+          description: Every refused or failed request, whatever its status (the same requests the metric `splicecache_requests_total{status="error"}` counts).
         error_rate:
           type: [number, 'null']
+          description: '`errors` / `requests`.'
+        server_errors:
+          type: integer
+          description: The part of `errors` that failed on the server's side (status 5xx).
+        server_error_rate:
+          type: [number, 'null']
+          description: '`server_errors` / `requests`.'
         requests_per_second:
           type: number
           description: 0 for "since start".

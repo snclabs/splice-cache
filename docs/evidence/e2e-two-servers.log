@@ -1,0 +1,4 @@
+ok    20 simultaneous requests over two processes all answered 43190
+ok    the result was computed 1 time(s) across both processes (want 1)
+ok    the other process answered with the changed price
+e2e-two-servers: all checks passed

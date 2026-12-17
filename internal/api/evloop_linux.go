@@ -24,7 +24,14 @@ import (
 
 const eventLoopSupported = true
 
+// maxPendingOut bounds the replies a connection may have waiting to be sent.
+// A client that sends commands without reading the replies is not read from
+// again until it catches up, so it cannot make the server hold an unbounded
+// amount of output.
+const maxPendingOut = 1 << 20
+
 type evConn struct {
+	paused     bool // not read from until pending output drains
 	fd         int
 	remote     string
 	in         []byte // input carried over while a command is incomplete
@@ -61,6 +68,7 @@ type evLoop struct {
 	args         [][]byte
 	local        *core.Local
 	open         atomic.Int32 // connections assigned to this thread
+	peakOut      atomic.Int64 // largest output a connection had waiting, for tests and diagnostics
 	stopAt       atomic.Int64 // unix nanoseconds after which remaining connections are cut; 0 while running
 	exited       chan struct{}
 }
@@ -342,28 +350,33 @@ func (l *evLoop) read(es *evServer, c *evConn) {
 	}
 	c.last = time.Now().Unix()
 	data := l.buf[:n]
-	carried := len(c.in) > 0
-	if carried {
+	if len(c.in) > 0 {
 		c.in = append(c.in, data...)
 		data = c.in
 	}
-	used := l.process(es, c, data)
-	if c.closed {
-		return
-	}
-	if rest := data[used:]; len(rest) > 0 {
-		if len(rest) > l.srv.Svc.Config().Server.MaxRequestBytes+64*1024 {
+	for {
+		used := l.process(es, c, data)
+		if c.closed {
+			return
+		}
+		// Commands may be left over because output is backing up (they are
+		// complete and wait their turn) or because the last one is not
+		// complete yet; only the latter is bounded by the request size.
+		pressured := len(c.out) >= maxPendingOut
+		rest := data[used:]
+		if !pressured && len(rest) > l.srv.Svc.Config().Server.MaxRequestBytes+64*1024 {
 			c.out = resp.AppendError(c.out, "ERR "+resp.ErrTooLarge.Error())
 			c.closeAfter = true
-		} else if carried {
-			c.in = append(c.in[:0], rest...)
-		} else {
-			c.in = append(c.in, rest...)
+			rest = nil
 		}
-	} else {
-		c.in = c.in[:0]
+		c.in = append(c.in[:0], rest...)
+		l.flush(es, c)
+		// Keep going while the output drained and complete commands remain.
+		if c.closed || c.paused || c.busy || !pressured || len(c.out) > 0 || len(c.in) == 0 {
+			return
+		}
+		data = c.in
 	}
-	l.flush(es, c)
 }
 
 func upperEq(b []byte, s string) bool {
@@ -388,7 +401,7 @@ func (l *evLoop) process(es *evServer, c *evConn, data []byte) int {
 	s := l.srv
 	max := s.Svc.Config().Server.MaxRequestBytes
 	pos := 0
-	for pos < len(data) && !c.busy && !c.closeAfter {
+	for pos < len(data) && !c.busy && !c.closeAfter && len(c.out) < maxPendingOut {
 		args, n, err := resp.ParseCommand(data[pos:], max, l.args)
 		if err != nil {
 			c.out = resp.AppendError(c.out, "ERR "+err.Error())
@@ -484,8 +497,17 @@ func (l *evLoop) flush(es *evServer, c *evConn) {
 	for len(c.out) > 0 {
 		n, err := syscall.Write(c.fd, c.out)
 		if err == syscall.EAGAIN {
-			// The peer is not reading fast enough: wait for writability.
-			l.arm(c, c.armed|syscall.EPOLLOUT)
+			// The peer is not reading fast enough: wait for writability, and
+			// stop reading from it while too much output is waiting.
+			if (len(c.out) >= maxPendingOut || len(c.in) > 0) && !c.paused {
+				c.paused = true
+				l.arm(c, syscall.EPOLLOUT)
+			} else {
+				l.arm(c, c.armed|syscall.EPOLLOUT)
+			}
+			if n := int64(len(c.out)); n > l.peakOut.Load() {
+				l.peakOut.Store(n)
+			}
 			return
 		}
 		if err == syscall.EINTR {
@@ -509,5 +531,36 @@ func (l *evLoop) flush(es *evServer, c *evConn) {
 	}
 	if c.closeAfter {
 		l.close(es, c)
+		return
 	}
+	if c.paused {
+		// The peer caught up: handle what it sent meanwhile, then read again.
+		c.paused = false
+		if len(c.in) > 0 && !c.busy {
+			pending := c.in
+			used := l.process(es, c, pending)
+			if c.closed {
+				return
+			}
+			c.in = append(c.in[:0], pending[used:]...)
+			if len(c.out) > 0 {
+				l.flush(es, c)
+				return
+			}
+		}
+		if !c.busy {
+			l.arm(c, evRead|(c.armed&syscall.EPOLLOUT))
+		}
+	}
+}
+
+// peakPendingOut reports the largest output any connection had waiting.
+func (es *evServer) peakPendingOut() int64 {
+	var peak int64
+	for _, l := range es.loops {
+		if n := l.peakOut.Load(); n > peak {
+			peak = n
+		}
+	}
+	return peak
 }

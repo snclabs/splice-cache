@@ -121,11 +121,14 @@ With `resources.max_memory: auto` (the default) the server reads its limit
 from `/sys/fs/cgroup/memory.max` and keeps its own memory below 90% of it;
 `resources.cache_memory: auto` is half of that.
 
-A host service finds its own limit at that path only inside a private cgroup
-namespace. The unit asks for one with `ProtectControlGroups=strict`, which
-systemd supports from version 257. On older versions systemd logs a warning
-for that line, the path does not show the service's limit, and `auto` applies
-no cap. In that case set an explicit size, about 90% of `MemoryMax`:
+A host service usually runs in a nested control group. The server therefore
+also follows its own entry in `/proc/self/cgroup` and reads `memory.max` of
+that group and of every group above it, taking the tightest limit, so the
+`MemoryMax` this unit sets is found on any systemd version. The unit also asks
+for a private cgroup namespace with `ProtectControlGroups=strict` (systemd 257
+and later; older versions log a warning for that line and ignore it). If the
+control-group files cannot be read at all, `auto` applies no cap; then set an
+explicit size, about 90% of `MemoryMax`:
 
 ```yaml
 resources:

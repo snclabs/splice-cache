@@ -72,7 +72,19 @@ when an engine is configured) the entry key and the similarity binding contain
 the model revision and `inference.prompt_revision`
 ([0002](0002-keys-from-meaning-not-wording.md)). A new model build or a new
 prompt therefore finds nothing stored under the old one. The revision is
-re-read from the engine at most every 60 seconds.
+re-read from the engine at most every 60 seconds; if a re-read fails, the
+last confirmed revision stays in use until the next attempt.
+
+**An unidentified build is never cached.** If the model listing cannot be
+read and no earlier answer is known, `modelRevision` reports that the build
+is not identified. Keying such results by the model's name alone could mix
+the results of two builds served under one name, so model-bound nodes then
+get no key at all: they are not eligible, not looked up, not offered as
+similar candidates and not stored, and a stored synthesis is treated the same
+way. The engine is still called and the answer returned, with a note in the
+response; `cache: only` fails with `CACHE_INCOMPLETE`. Caching resumes with
+the first request after the build is identified. The isolation salt in that
+state is derived with a fixed placeholder for the revision.
 
 ### The isolation salt
 
@@ -150,9 +162,13 @@ Costs and limits:
 - The probe costs three generations over a long prompt each time it runs.
 - The counter fallback reads engine-wide counters; other traffic on the same
   engine during the probe can distort it.
-- If the model list cannot be read and no revision is known yet, results are
-  keyed with `unverified:<model name>`; a different build served under the
-  same name would then not be told apart.
+- While the build is unidentified every model-bound result is computed again
+  for every request: correctness is kept at the price of the cache for those
+  results. An engine that never exposes a readable model list therefore gets
+  no result caching for model-bound operations.
+- A build that changes is noticed at the next revision check, up to 60
+  seconds later; within that time results can still be stored under the
+  previous revision.
 - The salt reaches the engine only for the engine kind whose adapter declares
   `Isolates`; for the other kind the probe reports `FAIL` rather than assuming
   isolation.
@@ -176,6 +192,9 @@ All against the scripted stand-in (`scriptedEngine` in
   reporting, the verdict becomes `UNKNOWN` and the strict doctor fails.
 - `TestUnverifiableEvidenceIsNeverStored`: a quote the engine invented is
   rejected and nothing is stored.
+- `TestUnidentifiedModelBuildIsNeverCached`: while the build cannot be
+  identified, model-bound results are neither reused nor stored and the
+  answer says so; caching resumes once the build is known.
 - `TestModelPlanIsValidatedAgainstTheQuestion`: a model-written plan that
   invents a number is discarded and planning is retried.
 

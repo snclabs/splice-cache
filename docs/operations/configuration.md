@@ -57,7 +57,7 @@ A variable of that form that names no existing key stops the server
 (`server.nope: unknown key`). Every other `SPLICECACHE_*` variable is ignored
 by the configuration loader. That covers the variables the tools read
 themselves (`SPLICECACHE_CONFIG`, and for the CLI `SPLICECACHE_ADDR`,
-`SPLICECACHE_ADMIN_ADDR`, `SPLICECACHE_TOKEN_FILE`) and the variables an
+`SPLICECACHE_ADMIN_ADDR`, `SPLICECACHE_RESP_ADDR`, `SPLICECACHE_TOKEN_FILE`) and the variables an
 orchestrator injects for a service that happens to be named `splicecache`,
 such as `SPLICECACHE_SERVICE_HOST` or `SPLICECACHE_PORT`.
 
@@ -133,11 +133,11 @@ some keys explicitly; its values are noted where they differ.
 | `admin_bind` | empty | Address of the diagnostics listener. Empty: the same as `bind`. | no |
 | `admin_port` | `7412` | Port of the diagnostics listener (`/livez`, `/readyz`, `/metrics`, `/admin/v1/*`). | no |
 | `max_request_bytes` | `262144` | Largest HTTP request body (413 `REQUEST_TOO_LARGE`) and largest RESP command. | no |
-| `request_timeout_ms` | `60000` | Time limit of one request (504 `DEADLINE_EXCEEDED`). A request may ask for less with `deadline_ms`. | yes |
+| `request_timeout_ms` | `60000` | Time limit of one request (504 `DEADLINE_EXCEEDED`). A request may ask for less with `deadline_ms`. Also the longest time a server keeps renewing its ownership of one computation, so a stuck computation cannot hold a result longer than this. | yes |
 | `graceful_shutdown_s` | `30` | After a stop signal or `shutdown`, requests in progress get this long to finish. | no |
 | `startup_wait_s` | `120` | Startup window. Until it passes, missing dependencies are re-checked every few seconds; afterwards every 30 seconds, with a warning in the log each time. The listeners are open either way and `/readyz` answers 503 until the dependencies are usable. `init --profile full` writes 600. | no |
 | `tls_cert_file`, `tls_key_file` | empty | Serve the API listener over TLS (1.2 or later). Set both or neither. | no |
-| `admin_tls` | `false` | Serve the diagnostics listener over TLS as well, with the same certificate. Needs the two keys above. The RESP listener is always plain. | no |
+| `admin_tls` | `false` | Serve the diagnostics listener over TLS as well, with the same certificate. Needs the two keys above. | no |
 | `runtime_dir` | empty | Demo mode: directory of the file through which the CLI of the same user finds the server and its local admin credential. Empty: `splicecache/` in the user's configuration directory. | no |
 
 ### `resp`
@@ -147,8 +147,9 @@ some keys explicitly; its values are noted where they differ.
 | `enabled` | `false` | Open the RESP2 listener. It accepts `AUTH`, `PING`, `QUIT`, `SPLICE.ASK`, `SPLICE.STATS`, `SPLICE.EXPLAIN` and nothing else. | no |
 | `bind` | empty | Its address. Empty: the same as `server.bind`. | no |
 | `port` | `7411` | Its port. | no |
-| `event_loop` | `auto` | `auto`: readiness-driven I/O threads where the platform has them (Linux); `off`: one goroutine per connection. | no |
+| `event_loop` | `auto` | `auto`: readiness-driven I/O threads where the platform has them (Linux); `off`: one goroutine per connection. With `tls: true` the listener always uses goroutines; the event loop serves plain sockets only. | no |
 | `io_threads` | `0` | I/O threads of the event loop, 0 to 256. 0 chooses from the CPU count. | no |
+| `tls` | `false` | Serve the RESP2 listener over TLS with the server certificate. Needs `server.tls_cert_file` and `server.tls_key_file`. The startup log then shows `resp_io=goroutines+tls`. | no |
 
 ### `auth`
 
@@ -164,7 +165,7 @@ some keys explicitly; its values are noted where they differ.
 | Key | Default | Meaning | Reload |
 |---|---|---|---|
 | `backend` | `memory` in demo, otherwise `remote` | `memory`: in the process, lost on exit, not shared between processes. `remote`: the store server, an external key-value server that speaks RESP2, supports server-side scripts and an append-only file; persistent and shared. | no |
-| `url_file` | empty | File holding the URL of the store server, `resp://[:password@]host:port/db` or `resps://` for TLS. With `backend: remote`, this or `url` is required. | no |
+| `url_file` | empty | File holding the URL of the store server, `resp://[:password@]host:port/db` or `resps://` for TLS. With `backend: remote`, this or `url` is required. For a store cluster, give the address of any one node and leave the database number out or at 0; see "Store cluster" below. | no |
 | `url` | empty | The URL inline. A URL with a password here produces a warning; prefer `url_file`. | no |
 | `prefix` | `sc:v1` | Prefix of every key in the store. Must start with `sc:`. | no |
 | `timeout_ms` | `250` | Time limit of one store operation. | no |
@@ -172,11 +173,27 @@ some keys explicitly; its values are noted where they differ.
 | `default_ttl_s` | `3600` | Lifetime of a stored result. A request may ask for less with `ttl_s`. | yes |
 | `max_entry_bytes` | `1048576` | A larger result is returned to the caller but not stored. | yes |
 | `max_namespace_bytes` | `536870912` | Byte budget of one namespace. See [resource-limits.md](resource-limits.md). | yes |
-| `lease_ttl_ms` | `15000` | How long one server owns a computation before another server may take it over. The owner renews its ownership every third of this time while the computation runs, so a computation longer than the lease is still stored; the lease only runs out when the owner stalls or dies. | no |
+| `lease_ttl_ms` | `15000` | How long one server owns a computation before another server may take it over. The owner renews its ownership every third of this time while the computation runs, for at most `server.request_timeout_ms`, so a computation longer than the lease is still stored; the lease only runs out when the owner stalls or dies. | no |
 | `read_consistency` | `strict` | `strict`: every request confirms the invalidation generation and source revisions with the store. `bounded`: with the store server, a view at most `bounded_staleness_ms` old may be used instead, so a source change can go unnoticed for that long. | no |
 | `bounded_staleness_ms` | `100` | Only used with `read_consistency: bounded`. | no |
 | `local_tier_bytes` | `268435456` | With the store server: memory for in-process copies of entries already read. | no |
 | `response_cache` | `true` | Keep the assembled answer of a fully reused request for identical later requests. It is used only while a fresh lookup returns the same valid entries. | yes |
+
+#### Store cluster
+
+The store may be a single server or a store cluster that partitions keys into
+16384 hash slots. Nothing is configured for it: point `storage.url_file` at
+any node. The server asks that node whether it belongs to a cluster, learns
+which node owns which slots, sends everything belonging to one scope to the
+node that owns its slot, follows the cluster's redirections, and refreshes its
+table when slots move. A cluster has database 0 only; a URL with another
+database number is refused (`a store cluster has database 0 only; remove the
+database number from the storage URL`). `splicecache-cli doctor` reads the
+durability settings of the node named in the URL only, so check the other
+nodes yourself. Cluster support is covered by tests against a three-node
+cluster (`TestStoreContractOnCluster`, `TestClusterRedirectionIsFollowed`,
+`TestScenarioSequencesOnStoreCluster`); it was not exercised by hand for this
+guide.
 
 ### `planner`
 
@@ -198,13 +215,59 @@ some keys explicitly; its values are noted where they differ.
 | `api_key_file` | empty | File holding a bearer key for the service. | no |
 | `top_k` | `8` | Candidates examined per missed result. | yes |
 | `min_similarity` | `0.82` | Lowest similarity a candidate may have, in (0, 1]. | yes |
-| `policy_file` | empty | File holding `min_similarity`, `top_k` and `require_condition_check` together with a record of what they were tuned on (`version`, `tuned_on`, `frozen_at`). Read at start and again on `config reload`; overrides the three keys here. | file content: yes |
+| `policy_file` | empty | The semantic policy file: `min_similarity`, `top_k`, `require_condition_check` and declared `synonyms`, together with a record of what they were tuned on. Overrides the three keys here. See "The semantic policy file" below. | see below |
 | `require_condition_check` | `true` | Reuse a candidate only if every answer-changing condition matches: numbers, negation, aspect, names, time, direction, and the remaining content words of the two wordings. A candidate that differs is rejected with the reason recorded (`aspect_differs`, `subject_differs`, `wording_differs` and so on). | no |
 | `timeout_ms` | `3000` | Time limit of one call to the embedding service. If it fails, the request continues with exact keys only and reports `embedding` as degraded. | no |
 
 With the built-in embedder and the default threshold, expect few matches: the
 acceptance test for re-worded questions (T06) lowers `min_similarity` to 0.55.
 Choose the threshold on your own data and freeze it in the policy file.
+Reuse by resemblance is deliberately conservative; declared synonyms are the
+way to let equivalent wordings meet.
+
+#### The semantic policy file
+
+`splicecache-server init` writes `semantic-policy.yaml` and points
+`semantic.policy_file` at it:
+
+```yaml
+version: 1
+min_similarity: 0.82
+top_k: 8
+require_condition_check: true
+synonyms: []
+# synonyms:
+#   - [연결, 접속, connection]
+#   - [길어진, 늘어난, 증가한]
+tuned_on: "not tuned yet - built-in starting value"
+frozen_at: ""
+```
+
+| Key | Meaning |
+|---|---|
+| `min_similarity`, `top_k`, `require_condition_check` | Override the keys of the same name in the `semantic` section. Read at start and again on `config reload`. |
+| `synonyms` | Groups of words your domain treats as the same. Every word of a group is rewritten to the group's first word before a text is embedded and before the condition check, so declared equivalents meet. Nothing is assumed beyond the declared groups. A group lists at least two words, each a single word, and a word may be in one group only. |
+| `version`, `tuned_on`, `frozen_at` | A record for people: what the values were tuned on, and when they were frozen. Other keys are errors. |
+
+Observed with the two groups `[연결, 접속]` and `[길어진, 늘어난, 증가한]` at
+the default threshold: after "…Alpha 연결 대기가 길어진 원인을 알려줘" was
+stored, "…Alpha 접속 대기가 늘어난 원인을 알려줘" was reused by resemblance
+(`reuse semantic`, similarity 1), while "…접속 대기가 줄어든 원인…" was
+rejected with `direction_differs`. Without the groups the second question was
+computed again.
+
+Things to know about synonyms in 0.1.0:
+
+- The synonym set is part of the identity of the candidate index. Changing it
+  starts a fresh candidate space; `splicecache-cli index rebuild --scope
+  current` re-embeds the stored entries of a namespace into it.
+- `config reload` applies a changed list (it is reported as
+  `semantic.synonyms` among the applied settings); rebuild the index afterwards
+  so stored entries meet the new list.
+- An invalid list is refused as a whole, at start and on reload, and the
+  running settings stay as they were: a group with fewer than two words
+  (`synonym group 1 needs at least two words`) or a word that appears in two
+  groups (`"접속" appears in two synonym groups`).
 
 ### `inference`
 
@@ -221,6 +284,13 @@ Choose the threshold on your own data and freeze it in the policy file.
 | `max_tokens` | `512` | Longest generated answer. | no |
 | `prompt_revision` | `p1` | Part of the key of every model-written result. Change it whenever prompts change, so earlier results are not reused. | no |
 
+If the engine's model listing cannot be read and no earlier answer is known,
+the server cannot tell which model build it is talking to. Results that
+depend on the model are then neither reused nor stored, the response carries
+the note "the model build could not be identified; results that depend on the
+model were neither reused nor stored", and a request with `cache: only` gets
+409 `CACHE_INCOMPLETE`.
+
 Nothing in this section has been exercised against a real engine; see
 [docs/evidence/acceptance.md](../evidence/acceptance.md).
 
@@ -236,14 +306,15 @@ Nothing in this section has been exercised against a real engine; see
 |---|---|---|---|
 | `max_concurrent` | `256` | Computations running at once on this server. | no |
 | `queue_limit` | `1024` | Computations allowed to wait for a slot; beyond it 429 `SERVER_BUSY`. | yes |
-| `tenant_concurrent` | `64` | Computations one tenant may run at once on this server; beyond it 429 `TENANT_BUSY`. 0 removes the limit. | yes |
-| `tenant_rate_per_s` | `0` | Requests per second for one namespace; beyond it 429 `RATE_LIMITED`. 0 disables rate limiting. | yes |
+| `tenant_concurrent` | `64` | Computations one tenant may run at once; beyond it 429 `TENANT_BUSY`. 0 removes the limit. Counted per server or across all servers sharing a store, see `enforcement`. | yes |
+| `tenant_rate_per_s` | `0` | Requests per second for one namespace; beyond it 429 `RATE_LIMITED`. 0 disables rate limiting. Counted like `tenant_concurrent`. | yes |
 | `tenant_burst` | `0` | Burst allowance of the rate limit. A value below the rate counts as the rate. | yes |
+| `enforcement` | `auto` | Where the tenant limits above are counted. `server`: each server counts on its own. `cluster`: counted in the store and shared by every server that uses it. `auto`: `cluster` with `storage.backend: remote`, `server` with the in-process store. With `cluster`, tenant names reach the store only as keyed digests; if the store cannot count, the server falls back to its own count and increments `splicecache_store_errors_total{op="limits"}`. `cluster` with the in-process store produces a warning. | yes |
 | `max_query_bytes` | `8192` | Longest question (413 `QUERY_TOO_LARGE`). | yes |
 | `conversation_ttl_s` | `1800` | How long the confirmed conditions of a conversation (`conversation_id`) are remembered. | no |
 | `preview_ttl_s` | `120` | How long an invalidation preview may be applied. | no |
 | `leaf_retries` | `1` | Retries of one computation after a retryable failure. | yes |
-| `wait_for_leader_ms` | `10000` | How long to wait for a result another server is computing (503 `LEADER_TIMEOUT`). | yes |
+| `wait_for_leader_ms` | `10000` | How long to wait for a result another server is computing. After that the request computes the result itself and answers without storing it (node reason `owner_slow`, `"stored": false`). | yes |
 | `plan_memo_entries` | `65536` | Prepared plans remembered per namespace; the memo is emptied when it is full. | no |
 | `trace_buffer_size` | `8192` | Request records kept in memory for `explain`. | no |
 | `slowlog_buffer_size` | `128` | Slow requests kept for `slowlog`. | no |
@@ -252,15 +323,15 @@ Nothing in this section has been exercised against a real engine; see
 
 | Key | Default | Meaning | Reload |
 |---|---|---|---|
-| `max_memory` | `auto` | Soft memory limit of the process. `auto`: 90% of the container or service memory limit, no cap if there is none. Or a size (`512MiB`, `2GiB`, plain bytes); `"0"` removes the cap. | no |
+| `max_memory` | `auto` | Soft memory limit of the process. `auto`: 90% of the tightest memory limit found on the process's control group or any of its ancestors (a container limit, or one set by a service manager); no cap if there is none. Or a size (`512MiB`, `2GiB`, plain bytes); `"0"` removes the cap. | no |
 | `cache_memory` | `auto` | Byte budget of the in-process store across all namespaces. `auto`: half of the memory limit. | no |
 | `cpu_threads` | `0` | Scheduler threads, 0 to 4096. 0 uses every CPU the process is allowed. | no |
-| `max_connections` | `10000` | Open connections of the API listener, and separately of the RESP listener. | no |
+| `max_connections` | `10000` | Open connections of the API listener, and separately of the RESP listener. Beyond it the API listener leaves new connections waiting; the RESP listener closes them at once. | no |
 | `max_entries_per_namespace` | `0` | Entry budget of one namespace. 0: unlimited. | yes |
 | `max_namespaces` | `10000` | Namespaces one server tracks; beyond it 429 `NAMESPACE_LIMIT`. | yes |
 | `read_timeout_ms` | `30000` | Time limit for reading one HTTP request. | no |
 | `write_timeout_ms` | `120000` | Time limit for writing one reply. | no |
-| `idle_timeout_s` | `120` | Idle connections are closed after this long. | no |
+| `idle_timeout_s` | `120` | Idle connections are closed after this long, on the HTTP listeners and on the RESP listener. | no |
 | `max_header_bytes` | `16384` | Largest HTTP request header. | no |
 
 How `auto` resolves on each platform is described in

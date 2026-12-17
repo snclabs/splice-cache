@@ -41,7 +41,7 @@ Written for this project instead of imported:
 |---|---|---|
 | Configuration and catalog file parser | `internal/yamlite` | A subset of YAML: block maps and sequences, single-line flow lists and maps, quoted and plain scalars, literal blocks, comments |
 | RESP2 codec | `internal/resp` | Encoding and decoding of the five RESP2 types; command parsing with limits |
-| Client for the remote store | `internal/store/remoteconn.go` | Connection pool, pipelining, authentication, optional TLS (`resps://`), script execution by digest |
+| Client for the remote store | `internal/store/remoteconn.go` | Connection pools, pipelining, authentication, optional TLS (`resps://`), script execution by digest, slot routing and redirection handling for a store cluster |
 | Metrics output | `internal/ops` | Counter families with fixed label strings, one histogram, gauges, written in the plain-text exposition format (`text/plain; version=0.0.4`) |
 | Readiness-driven I/O for the RESP listener | `internal/api/evloop_linux.go` | epoll through `syscall`, Linux only |
 | Built-in embedder | `internal/semantic` | Hashed character n-grams; no model, no network |
@@ -68,15 +68,17 @@ Costs:
   are rejected. Flow collections must fit on one line. A file holds one
   document: a leading `---` is allowed, a second document is refused. A
   configuration written with features outside the subset does not load.
-- **The store client speaks to one endpoint.** It does not follow cluster
-  redirections or discover replicas.
+- **The store client implements what the store layer needs and no more.** It
+  speaks RESP2, pools connections, pipelines, runs scripts by digest, and
+  routes by slot on a store cluster, following the cluster's redirections. It
+  does not read from replicas and has no publish/subscribe support.
 - The metrics output supports what the server emits and nothing more.
 - The event loop exists for Linux only; other platforms serve the RESP
   listener with one goroutine per connection
   ([0011](0011-resp-listener-event-loop.md)).
-- The race detector needs a C toolchain even though the product does not; it
-  was not run on the development host and is left to CI
-  (`../evidence/acceptance.md`).
+- The race detector needs a C compiler on the test host even though the
+  product does not; the suite was run under it for the acceptance record
+  (`../evidence/acceptance.md`, "Concurrency safety").
 
 ## How it is tested
 

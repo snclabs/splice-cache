@@ -134,6 +134,15 @@ type Store interface {
 	// when the caller no longer owns the computation.
 	Renew(ctx context.Context, scope, key, owner string, token int64, ttl time.Duration) (bool, error)
 	Release(ctx context.Context, scope, key, owner string, token int64) error
+	// Admit takes one of limit slots of a shared allowance named key for the
+	// holder id until untilMs (wall clock); holders past their time are
+	// dropped first. Leave gives the slot back. Several servers sharing a
+	// store share the allowance.
+	Admit(ctx context.Context, key, id string, limit int, untilMs int64) (bool, error)
+	Leave(ctx context.Context, key, id string) error
+	// Take removes one token from the shared bucket named key, refilled at
+	// rate tokens per second up to burst. It reports false when empty.
+	Take(ctx context.Context, key string, rate, burst float64) (bool, error)
 	PutBlob(ctx context.Context, scope, kind, id string, data []byte, ttl time.Duration) error
 	GetBlob(ctx context.Context, scope, kind, id string) ([]byte, error)
 	DelBlob(ctx context.Context, scope, kind, id string) error

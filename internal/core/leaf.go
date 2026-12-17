@@ -304,7 +304,11 @@ func (r *run) llmAnswer(ctx context.Context, n *graph.Node, row *source.Row) (*g
 func (r *run) generate(ctx context.Context, req engine.Request) (*engine.Result, *Error) {
 	s := r.s
 	if r.cfg.Inference.IsolateByScope {
-		req.Salt = engine.Salt(s.secret, r.sc.id, s.modelRevision(ctx), r.cfg.Inference.PromptRevision)
+		rev, ok := s.modelRevision(ctx)
+		if !ok {
+			rev = "unidentified"
+		}
+		req.Salt = engine.Salt(s.secret, r.sc.id, rev, r.cfg.Inference.PromptRevision)
 	}
 	tctx, cancel := context.WithTimeout(ctx, time.Duration(r.cfg.Inference.TimeoutMs)*time.Millisecond)
 	res, err := s.Engine.Generate(tctx, req)
@@ -367,23 +371,28 @@ func (r *run) modelCache() ModelCache {
 
 // modelRevision returns the identity of the served model build. Results that
 // depend on the model are keyed by it, so a changed model never reuses them.
-func (s *Service) modelRevision(ctx context.Context) string {
+//
+// ok is false when the build cannot be identified (the engine's model listing
+// could not be read and no earlier answer is known). Results that depend on
+// the model are then neither reused nor stored: keying them by the model's
+// name alone could mix the results of two builds served under one name.
+func (s *Service) modelRevision(ctx context.Context) (rev string, ok bool) {
 	if s.Engine == nil {
-		return ""
+		return "", true
 	}
 	if p := s.modelRev.Load(); p != nil && time.Now().Unix()-s.revAt.Load() < 60 {
-		return *p
+		return *p, true
 	}
 	tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	rev, err := s.Engine.Revision(tctx)
 	cancel()
 	if err != nil {
 		if p := s.modelRev.Load(); p != nil {
-			return *p
+			return *p, true // the last confirmed build; re-checked at the next call
 		}
-		rev = "unverified:" + s.Engine.Model()
+		return "", false
 	}
 	s.modelRev.Store(&rev)
 	s.revAt.Store(time.Now().Unix())
-	return rev
+	return rev, true
 }

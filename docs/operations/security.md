@@ -105,6 +105,10 @@ Consequences for operators:
 - Changing the scope secret makes everything stored so far unreachable.
 - Source changes made through the API (`source set`) belong to the namespace
   they were made in. Another namespace still sees the catalog's revision.
+- With `limits.enforcement: cluster` (the default with a store server), the
+  counters of the tenant limits live in the store. Tenant names are not
+  written there; each counter is named by a keyed digest of the tenant under
+  the scope secret.
 
 With a model engine and `inference.isolate_by_scope: true`, every engine call
 carries a salt derived from the scope, the model revision and the prompt
@@ -185,7 +189,7 @@ HTTP requests without any token are counted
 | Listener | Default | Guidance |
 |---|---|---|
 | API, 7410 | 127.0.0.1, plain HTTP | Expose it only behind TLS: a proxy in front, or `server.tls_cert_file` and `server.tls_key_file`. Outside demo mode the server warns when it listens beyond loopback without TLS. |
-| RESP, 7411 | off | Plain text. A token sent with `AUTH` is readable on the wire. Loopback or a private network only. |
+| RESP, 7411 | off; plain when enabled | Without `resp.tls` a token sent with `AUTH` is readable on the wire: loopback or a private network only. Set `resp.tls` before it crosses a network. |
 | Diagnostics, 7412 | the API's address, plain HTTP | `/metrics`, `/livez`, `/readyz` are open; `/admin/v1/*` takes a token. Loopback, or a cluster-internal Service; never an Ingress or a load balancer. Set `server.admin_tls` if admin tokens cross a network, and give the listener its own address with `server.admin_bind` if the API must listen more widely. |
 | Store server | not SpliceCache's | A password, no public address, and `resps://` when it is on another host. |
 
@@ -197,31 +201,48 @@ separate cluster-internal Service.
 The RESP listener accepts six commands (`AUTH`, `PING`, `QUIT`, `SPLICE.ASK`,
 `SPLICE.STATS`, `SPLICE.EXPLAIN`). Outside demo mode only `AUTH`, `PING` and
 `QUIT` work before authentication. Nothing received there is forwarded to the
-store server.
+store server. A client that sends commands without reading the replies is
+not read from while about 1 MiB of replies waits for it, and still receives
+every reply; idle connections are closed after `resources.idle_timeout_s`;
+connections beyond `resources.max_connections` are closed at once.
 
 ### TLS
 
-- `server.tls_cert_file` and `server.tls_key_file` make the **API listener**
-  serve HTTPS (TLS 1.2 or later). Set both.
-- `server.admin_tls: true` makes the **diagnostics listener** serve HTTPS
-  with the same certificate. It needs the two keys above; without them the
-  server refuses to start (`server.admin_tls: needs server.tls_cert_file and
-  server.tls_key_file`). Without `admin_tls` the diagnostics listener is
-  plain HTTP, and tokens for `/admin/v1/*` cross it unencrypted.
-- The **RESP listener** is always plain.
-- The CLI has one switch per address: `--tls` for the API address (`ping`,
-  `info`, `ask`, `plan`, `explain`, `stats`, `slowlog`, `cache`) and
-  `--admin-tls` for the diagnostics address (`health`, `doctor`,
-  `invalidate`, `source`, `index`, `config`, `shutdown`). It verifies the
-  certificate against the system's trusted roots.
+All three listeners can be encrypted with one certificate. Each is switched
+on separately, and each is plain until it is.
+
+| Listener | Setting | CLI option |
+|---|---|---|
+| API | `server.tls_cert_file` and `server.tls_key_file` (TLS 1.2 or later; set both) | `--tls` |
+| Diagnostics | `server.admin_tls: true` | `--admin-tls` |
+| RESP2 | `resp.tls: true` | `--resp-tls` |
+
+- `admin_tls` and `resp.tls` use the certificate of the API listener and need
+  its two keys; without them the server refuses to start
+  (`resp.tls: needs server.tls_cert_file and server.tls_key_file`).
+- Without `admin_tls`, tokens for `/admin/v1/*` cross the diagnostics
+  listener unencrypted; without `resp.tls`, so does the token sent with
+  `AUTH`.
+- With `resp.tls` the listener is served with one goroutine per connection
+  (the startup log shows `resp_io=goroutines+tls`); the event loop is for
+  plain sockets. The throughput figures in `bench/results` were measured
+  without TLS.
+- The CLI verifies certificates against the system's trusted roots.
+  `--ca-file FILE` (PEM) trusts a private certificate authority, or a
+  self-signed certificate, for all three options:
 
   ```sh
-  splicecache-cli --tls ping
-  splicecache-cli --tls --admin-tls health
+  splicecache-cli --tls --admin-tls --resp-tls --ca-file tls.crt ping
+  splicecache-cli --tls --admin-tls --resp-tls --ca-file tls.crt health
+  splicecache-cli --tls --admin-tls --resp-tls --ca-file tls.crt raw PING
   ```
 
-- Terminating TLS in a proxy in front of the server is the alternative, and
-  is what the deployment files assume.
+  Each option belongs to one address: `--tls` to API commands (`ping`,
+  `info`, `ask`, `plan`, `explain`, `stats`, `slowlog`, `cache`),
+  `--admin-tls` to diagnostics commands (`health`, `doctor`, `invalidate`,
+  `source`, `index`, `config`, `shutdown`), `--resp-tls` to `raw`.
+- Terminating TLS in a proxy in front of the server is the alternative for
+  the API, and is what the deployment files assume.
 - The connection to the store server uses TLS when its URL starts with
   `resps://`.
 

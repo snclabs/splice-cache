@@ -118,7 +118,19 @@ func (s *Server) Start() error {
 		}
 		s.RespAddr = ln.Addr().String()
 		s.respLn, s.RespIO = limit(ln, cfg.Resources.MaxConnections), "goroutines"
-		if eventLoopSupported && cfg.Resp.EventLoop != "off" {
+		if cfg.Resp.TLS {
+			// Encrypted connections are served by goroutines; the I/O
+			// threads work on plain sockets.
+			cert, err := tls.LoadX509KeyPair(cfg.Server.TLSCertFile, cfg.Server.TLSKeyFile)
+			if err != nil {
+				mainLn.Close()
+				adminLn.Close()
+				ln.Close()
+				return fmt.Errorf("server.tls_cert_file: %w", err)
+			}
+			s.respLn = tls.NewListener(s.respLn, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+			s.RespIO = "goroutines+tls"
+		} else if eventLoopSupported && cfg.Resp.EventLoop != "off" {
 			if es, err := startEventLoops(s, ln, cfg.Resp.IOThreads, cfg.Resources.MaxConnections); err == nil {
 				s.respLn, s.events, s.RespIO = ln, es, "event-loop"
 			} else {

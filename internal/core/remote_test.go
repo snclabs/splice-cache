@@ -20,6 +20,7 @@ import (
 	"github.com/snclabs/splice-cache/internal/graph"
 	"github.com/snclabs/splice-cache/internal/resp"
 	"github.com/snclabs/splice-cache/internal/store"
+	"github.com/snclabs/splice-cache/internal/storetest"
 )
 
 // These tests need a real store server. Set SPLICECACHE_TEST_STORE_SERVER to the path
@@ -417,4 +418,135 @@ func TestScenarioSequencesOnRemoteStore(t *testing.T) {
 	f := &failures{t: t, name: "I remote sequences"}
 	runSequence(t, e, f, rand.New(rand.NewSource(909)), scenarioCount(500), false)
 	f.done()
+}
+
+// A live owner that is slow does not make other servers fail: after waiting
+// limits.wait_for_leader_ms they compute the result themselves and answer
+// without storing it. A stuck owner stops renewing after the longest time a
+// request may run, so ownership passes on.
+func TestSlowOwnerDoesNotFailOthers(t *testing.T) {
+	p := startStore(t, t.TempDir(), 0)
+	short := func(c *config.Config) {
+		c.Storage.LeaseTTLMs = 300
+		c.Limits.WaitForLeaderMs = 400
+		c.Server.RequestTimeoutMs = 1200
+	}
+	a, b := remoteEnv(t, p, short), remoteEnv(t, p, short)
+	entered, release := make(chan struct{}), make(chan struct{})
+	a.Hooks.BeforeLeaf = func(*graph.Node) { close(entered); <-release }
+	lateDone := make(chan *Response, 1)
+	go func() {
+		r, _ := a.Ask(context.Background(), a.user, &AskRequest{Query: qAlpha, Namespace: "demo", Explain: true}, "test", nil)
+		lateDone <- r
+	}()
+	<-entered
+	// "a" is alive and renewing: "b" waits, then computes without storing.
+	r, err := b.askWith(b.user, AskRequest{Query: qAlpha})
+	if err != nil || amount(t, r, "amount") != 10000 {
+		t.Fatalf("a slow owner made another server fail: %v", err)
+	}
+	if n := r.Nodes[0]; n.Reason != "owner_slow" || n.Stored == nil || *n.Stored {
+		t.Fatalf("the waiting server should answer without storing: %+v", n)
+	}
+	// After the longest request time, "a" stops renewing; its lease runs out
+	// and the next request takes ownership and stores.
+	time.Sleep(1500 * time.Millisecond)
+	r, err = b.askWith(b.user, AskRequest{Query: qAlpha})
+	if err != nil || r.Nodes[0].Stored == nil || !*r.Nodes[0].Stored {
+		t.Fatalf("ownership did not pass on from a stuck owner: %v %+v", err, r)
+	}
+	close(release)
+	if late := <-lateDone; late != nil && late.Nodes[0].Stored != nil && *late.Nodes[0].Stored {
+		t.Error("the stuck owner's late result was stored after it lost ownership")
+	}
+}
+
+// The sequence scenario against a three-node store cluster, shared by two
+// servers: answers stay right while scopes spread over the nodes.
+func TestScenarioSequencesOnStoreCluster(t *testing.T) {
+	addrs := storetest.StartCluster(t)
+	newRemote := func() *testEnv {
+		s, err := store.NewRemote(store.RemoteOptions{URL: "resp://" + addrs[0] + "/0", Prefix: "sc:v1", Timeout: 2 * time.Second, MaxEntry: 1 << 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return newEnv(t, func(c *config.Config) { c.Storage.Backend = "remote" }, s, nil)
+	}
+	e := newRemote()
+	f := &failures{t: t, name: "K cluster sequences"}
+	runSequence(t, e, f, rand.New(rand.NewSource(1111)), scenarioCount(500), false)
+	f.done()
+	// A second server on the same cluster gives the same answer.
+	other := newRemote()
+	if mine, theirs := e.ask(qC), other.ask(qC); amount(t, mine, "total") != amount(t, theirs, "total") {
+		t.Errorf("two servers on one cluster disagree: %v vs %v", mine.Data, theirs.Data)
+	}
+}
+
+// Tenant limits counted in the store are shared by every server using it.
+func TestTenantLimitsAreSharedAcrossServers(t *testing.T) {
+	p := startStore(t, t.TempDir(), 0)
+	limited := func(c *config.Config) { c.Limits.TenantConcurrent = 1; c.Limits.TenantRatePerS = 0 }
+	a, b := remoteEnv(t, p, limited), remoteEnv(t, p, limited)
+	entered, release := make(chan struct{}), make(chan struct{})
+	a.Hooks.BeforeLeaf = func(*graph.Node) { close(entered); <-release }
+	done := make(chan struct{})
+	go func() { a.askWith(a.user, AskRequest{Query: qAlpha}); close(done) }()
+	<-entered
+	// Same tenant, other server, other question: the tenant's one slot is taken.
+	if _, err := b.askWith(b.user, AskRequest{Query: qBeta}); err == nil || err.Code != "TENANT_BUSY" {
+		t.Errorf("the tenant allowance was not shared: %v", err)
+	}
+	// Another tenant is not affected.
+	other := &Principal{ID: "o", Role: RoleReader, Tenant: "other", Group: "ops", Namespaces: []string{"demo"}}
+	if _, err := b.askWith(other, AskRequest{Query: qBeta}); err != nil {
+		t.Errorf("another tenant was refused: %v", err)
+	}
+	close(release)
+	<-done
+	if _, err := b.askWith(b.user, AskRequest{Query: qGamma}); err != nil {
+		t.Errorf("the slot was not given back: %v", err)
+	}
+
+	// The request rate of a namespace is shared too.
+	rated := func(c *config.Config) { c.Limits.TenantRatePerS = 1; c.Limits.TenantBurst = 3 }
+	c1, c2 := remoteEnv(t, p, rated), remoteEnv(t, p, rated)
+	ns := &Principal{ID: "r", Role: RoleReader, Tenant: "rated", Group: "g", Namespaces: []string{"demo"}}
+	allowed := 0
+	for i := 0; i < 8; i++ {
+		env := c1
+		if i%2 == 1 {
+			env = c2
+		}
+		if _, err := env.askWith(ns, AskRequest{Query: qAlpha}); err == nil {
+			allowed++
+		} else if err.Code != "RATE_LIMITED" {
+			t.Fatal(err)
+		}
+	}
+	if allowed != 3 {
+		t.Errorf("two servers together allowed %d requests against a shared burst of 3", allowed)
+	}
+}
+
+// storage.read_consistency: bounded serves from a view of the source
+// revisions that may be up to bounded_staleness_ms old; strict never does.
+func TestReadConsistency(t *testing.T) {
+	p := startStore(t, t.TempDir(), 0)
+	bounded := func(c *config.Config) { c.Storage.ReadConsistency = "bounded"; c.Storage.BoundedStalenessMs = 300 }
+	reader, writer := remoteEnv(t, p, bounded), remoteEnv(t, p, nil)
+	reader.ask(qAlpha)
+	reader.ask(qAlpha)
+	writer.setPrice("seoul", "alpha", 150)
+	time.Sleep(350 * time.Millisecond)
+	if r := reader.ask(qAlpha); amount(t, r, "amount") != 15000 {
+		t.Errorf("bounded reads still served the old price after the staleness bound: %v", r.Data)
+	}
+	strict := remoteEnv(t, p, nil)
+	strict.ask(qAlpha)
+	writer.setPrice("seoul", "alpha", 170)
+	if r := strict.ask(qAlpha); amount(t, r, "amount") != 17000 {
+		t.Errorf("strict reads served an old price: %v", r.Data)
+	}
 }

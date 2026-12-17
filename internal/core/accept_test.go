@@ -13,6 +13,7 @@ import (
 	"github.com/snclabs/splice-cache/internal/config"
 	"github.com/snclabs/splice-cache/internal/engine"
 	"github.com/snclabs/splice-cache/internal/graph"
+	"github.com/snclabs/splice-cache/internal/ops"
 	"github.com/snclabs/splice-cache/internal/store"
 )
 
@@ -472,14 +473,15 @@ func TestLimitsAndValidation(t *testing.T) {
 // scriptedEngine is a TEST DOUBLE. It proves how SpliceCache accounts for and
 // isolates engine calls; it proves nothing about any real engine.
 type scriptedEngine struct {
-	mu       sync.Mutex
-	revision string
-	calls    int
-	reportKV bool
-	seen     map[string]int // salt+prefix -> prefix tokens already computed
-	salts    []string
-	answer   func(r engine.Request) string
-	failNext bool
+	mu           sync.Mutex
+	revision     string
+	revisionDown bool // the model listing cannot be read
+	calls        int
+	reportKV     bool
+	seen         map[string]int // salt+prefix -> prefix tokens already computed
+	salts        []string
+	answer       func(r engine.Request) string
+	failNext     bool
 }
 
 func (s *scriptedEngine) Name() string   { return "vllm" }
@@ -488,6 +490,9 @@ func (s *scriptedEngine) Isolates() bool { return true }
 func (s *scriptedEngine) Revision(context.Context) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.revisionDown {
+		return "", fmt.Errorf("model listing unavailable")
+	}
 	return s.revision, nil
 }
 func (s *scriptedEngine) PrefixCounters(context.Context) (float64, float64, bool, error) {
@@ -764,5 +769,159 @@ func TestDoctorReportsWhatItObserved(t *testing.T) {
 	}
 	if _, err := e.Doctor(context.Background(), e.user, false); err == nil || err.Status != 403 {
 		t.Error("a reader ran the doctor")
+	}
+}
+
+// While the model build cannot be identified, results that depend on the
+// model are neither reused nor stored; the answer says so. Caching resumes
+// as soon as the build is known again.
+func TestUnidentifiedModelBuildIsNeverCached(t *testing.T) {
+	eng := newScripted(func(engine.Request) string {
+		return `{"quotes": ["원인은 Alpha 연결 풀의 최대 연결 수가 50으로 설정되어 연결 대기가 길어진 것이다."]}`
+	})
+	eng.revisionDown = true
+	e := newEnv(t, func(c *config.Config) { c.Inference.Engine = "vllm" }, nil, eng)
+	q := "doc:ops-note-1 에서 응답이 느려진 원인을 알려줘"
+	for i := 0; i < 2; i++ {
+		r := e.ask(q)
+		if r.Work.LLMCalls != 1 || r.Cache.Eligible != 0 || r.Cache.Reused != 0 {
+			t.Fatalf("ask %d: %+v %+v", i, r.Work, r.Cache)
+		}
+		if len(r.Notes) == 0 || !strings.Contains(r.Notes[0], "could not be identified") {
+			t.Errorf("ask %d: the answer does not say why nothing was cached: %v", i, r.Notes)
+		}
+	}
+	if n := e.stored(e.user, "demo"); n != 0 {
+		t.Fatalf("%d results stored under an unidentified model build", n)
+	}
+	if _, err := e.askWith(e.user, AskRequest{Query: q, Cache: "only"}); err == nil || err.Code != "CACHE_INCOMPLETE" {
+		t.Errorf("cache=only answered from nothing: %v", err)
+	}
+	eng.mu.Lock()
+	eng.revisionDown = false
+	eng.mu.Unlock()
+	e.ask(q)
+	if r := e.ask(q); r.Cache.Status != "full" || r.Work.LLMCalls != 0 {
+		t.Errorf("caching did not resume once the build was known: %+v %+v", r.Cache, r.Work)
+	}
+}
+
+// Statistics count every failed request as an error, and the server-side
+// part separately, like the requests metric does.
+func TestStatisticsCountClientAndServerErrors(t *testing.T) {
+	e := newEnv(t, nil, nil, nil)
+	e.ask(qC)
+	e.askWith(e.user, AskRequest{Query: "Alpha 한 대를 100시간 쓰면 얼마야?"}) // 422
+	e.askWith(e.user, AskRequest{Query: qC, Cache: "nonsense"})      // 400
+	st, _ := e.Stats(context.Background(), e.admin, "demo", 0)
+	s := st["server"].(map[string]any)["since_start"].(ops.Summary)
+	if s.Requests != 3 || s.Errors != 2 || s.ServerErrors != 0 || s.ErrorRate == nil || *s.ErrorRate < 0.66 {
+		t.Fatalf("%+v", s)
+	}
+}
+
+// limits.max_concurrent and limits.queue_limit: work beyond the running and
+// waiting allowance is refused, and waiting work runs once a slot frees.
+func TestServerQueueLimit(t *testing.T) {
+	e := newEnv(t, func(c *config.Config) {
+		c.Limits.MaxConcurrent = 1
+		c.Limits.QueueLimit = 1
+		c.Limits.TenantConcurrent = 0
+	}, nil, nil)
+	release := make(chan struct{})
+	entered := make(chan string, 4)
+	e.Hooks.BeforeLeaf = func(n *graph.Node) { entered <- n.Str("service"); <-release }
+	results := make(chan *Error, 2)
+	go func() {
+		_, err := e.askWith(e.user, AskRequest{Query: "서울에서 Alpha 한 대를 100시간 쓰면 얼마야?"})
+		results <- err
+	}()
+	<-entered // the one running slot is taken
+	go func() {
+		_, err := e.askWith(e.user, AskRequest{Query: "서울에서 Beta 한 대를 100시간 쓰면 얼마야?"})
+		results <- err
+	}()
+	for e.waiting.Load() == 0 {
+		time.Sleep(time.Millisecond) // the second waits in the queue
+	}
+	if _, err := e.askWith(e.user, AskRequest{Query: "서울에서 Gamma 한 대를 100시간 쓰면 얼마야?"}); err == nil || err.Code != "SERVER_BUSY" || err.Status != 429 {
+		t.Fatalf("a full queue accepted more work: %v", err)
+	}
+	close(release)
+	for i := 0; i < 2; i++ {
+		if err := <-results; err != nil {
+			t.Errorf("queued work failed: %v", err)
+		}
+	}
+}
+
+// limits.tenant_concurrent counted by one server.
+func TestTenantConcurrencyOnOneServer(t *testing.T) {
+	e := newEnv(t, func(c *config.Config) { c.Limits.TenantConcurrent = 1 }, nil, nil)
+	release, entered := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool // only the first computation waits (sync.Once would make the others wait too)
+	e.Hooks.BeforeLeaf = func(*graph.Node) {
+		if first.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		e.askWith(e.user, AskRequest{Query: "서울에서 Alpha 한 대를 100시간 쓰면 얼마야?"})
+		close(done)
+	}()
+	<-entered
+	if _, err := e.askWith(e.user, AskRequest{Query: "서울에서 Beta 한 대를 100시간 쓰면 얼마야?"}); err == nil || err.Code != "TENANT_BUSY" {
+		t.Errorf("a tenant ran beyond its allowance: %v", err)
+	}
+	other := &Principal{ID: "o", Role: RoleReader, Tenant: "other", Group: "ops", Namespaces: []string{"demo"}}
+	if _, err := e.askWith(other, AskRequest{Query: "서울에서 Beta 한 대를 100시간 쓰면 얼마야?"}); err != nil {
+		t.Errorf("another tenant was held back: %v", err)
+	}
+	close(release)
+	<-done
+	if _, err := e.askWith(e.user, AskRequest{Query: "서울에서 Gamma 한 대를 100시간 쓰면 얼마야?"}); err != nil {
+		t.Errorf("the allowance was not given back: %v", err)
+	}
+}
+
+// resources.max_namespaces bounds how many scopes one server tracks.
+func TestNamespaceLimit(t *testing.T) {
+	e := newEnv(t, func(c *config.Config) { c.Resources.MaxNamespaces = 2 }, nil, nil)
+	for _, ns := range []string{"one", "two"} {
+		if _, err := e.askWith(e.admin, AskRequest{Query: qC, Namespace: ns}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.askWith(e.admin, AskRequest{Query: qC, Namespace: "three"}); err == nil || err.Code != "NAMESPACE_LIMIT" || err.Status != 429 {
+		t.Errorf("a third namespace was tracked: %v", err)
+	}
+	if _, err := e.askWith(e.admin, AskRequest{Query: qC, Namespace: "one"}); err != nil {
+		t.Errorf("a known namespace was refused: %v", err)
+	}
+}
+
+// Declared synonyms let an equivalent wording meet a stored result; without
+// them the same wording is computed anew.
+func TestDeclaredSynonymsAllowEquivalentWording(t *testing.T) {
+	base := "doc:ops-note-1 에서 Alpha 연결 대기가 길어진 원인을 알려줘"
+	other := "doc:ops-note-1 에서 Alpha 접속 대기가 늘어난 원인을 알려줘"
+	plain := newEnv(t, nil, nil, nil)
+	plain.ask(base)
+	if r := plain.ask(other); r.Nodes[0].Action != "compute" {
+		t.Fatalf("reused without a declared synonym: %+v", r.Nodes[0])
+	}
+	e := newEnv(t, func(c *config.Config) {
+		c.Semantic.Synonyms = [][]string{{"연결", "접속"}, {"길어진", "늘어난", "증가한"}}
+	}, nil, nil)
+	e.ask(base)
+	r := e.ask(other)
+	if n := r.Nodes[0]; n.Action != "reuse" || n.Reason != "semantic" {
+		t.Fatalf("a declared equivalent wording was not reused: %+v", n)
+	}
+	// A wording that differs in an undeclared word still does not meet it.
+	if r := e.ask("doc:ops-note-1 에서 Beta 접속 대기가 늘어난 원인을 알려줘"); r.Nodes[0].Action != "compute" {
+		t.Fatalf("another subject was reused: %+v", r.Nodes[0])
 	}
 }

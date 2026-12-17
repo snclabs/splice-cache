@@ -56,9 +56,10 @@ No release has been published yet; until one is, "latest" means the current
 - Demo mode accepting unauthenticated requests. That is its documented
   behaviour; do not expose a demo server.
 - The diagnostics listener serving `/livez`, `/readyz` and `/metrics` without a
-  token, the RESP listener not offering TLS, and the diagnostics listener
-  being plain HTTP unless `server.admin_tls` is set. These are
-  documented; keep those ports on loopback or a private network.
+  token, and a listener being unencrypted because its TLS setting
+  (`server.tls_cert_file`, `server.admin_tls`, `resp.tls`) was left off.
+  Both are documented; keep unencrypted ports on loopback or a private
+  network.
 - Vulnerabilities of the store server, the model engine, the embedding
   service, the container runtime or the orchestrator themselves. Report those
   to their maintainers. Tell us if SpliceCache makes one of them easier to
@@ -78,7 +79,7 @@ Operators: this is the short form of
       `server.tls_key_file`).
 - [ ] Keep the diagnostics port (7412) and the RESP port (7411) off public
       networks. Do not route an Ingress or load balancer to them. Set
-      `server.admin_tls` if admin tokens cross a network.
+      `server.admin_tls` and `resp.tls` if tokens cross a network on them.
 - [ ] Give every application its own credential with the lowest role that
       works, usually `reader`, limited to the namespaces it needs. Do not hand
       out `*`.

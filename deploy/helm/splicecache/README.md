@@ -185,7 +185,16 @@ externalStore:
   urlKey: store_url
 ```
 
-What SpliceCache expects from the store server:
+A store cluster works as well as a single store server. Put the URL of any
+one node in the Secret. A cluster has database 0 only, so leave the database
+number out of the URL or use `/0`. SpliceCache learns the other nodes from
+that node and connects to each of them at the address the cluster announces:
+every node must be reachable from the pods, and allowed in
+`networkPolicy.egress.externalStore` when network policies are on. The
+bundled store server stays a single instance.
+
+What SpliceCache expects from the store server (from every node of a
+cluster):
 
 - The append-only file enabled (`appendonly yes`, `appendfsync everysec`).
   `splicecache-cli doctor` reads these settings from the store server and
@@ -258,6 +267,14 @@ cache: a result stored by one pod is not visible to the others, and an
 invalidation only reaches the pod that received it. The chart therefore
 refuses `replicaCount > 1` and `autoscaling.enabled` with in-process storage.
 
+Tenant limits (`config.limits.tenant_concurrent`, `tenant_rate_per_s`,
+`tenant_burst`) follow `config.limits.enforcement`. With the default `auto`
+and remote storage they are counted in the store and shared by all replicas;
+with in-process storage each pod counts on its own. `server` forces per-pod
+counting, `cluster` asks for shared counting. If the store cannot count at
+some moment, the pod counts on its own for that request and records
+`splicecache_store_errors_total{op="limits"}`.
+
 All replicas must use the same scope secret. The scope secret is an input to
 the identifiers under which entries are stored; pods with different secrets
 would not find each other's entries. Using one Secret for the release, as the
@@ -312,6 +329,10 @@ Notes:
   issued by a certificate authority the image trusts; otherwise set
   `tests.enabled: false`. Inside a server pod, run the client with
   `--admin-tls` and an `--admin-addr` the certificate is valid for.
+- `config.resp.tls: true` serves the RESP2 listener over TLS with the server
+  certificate; it needs `tls_cert_file` and `tls_key_file` too. The RESP2
+  port of the API Service (`service.respPort`) then carries TLS, and clients
+  must connect with TLS.
 - The API is plain HTTP unless `config.server.tls_cert_file` and
   `tls_key_file` are set (mount the certificate with `extraVolumes`).
   Otherwise terminate TLS in front of the server, for example at the
@@ -449,14 +470,14 @@ comments in `values.yaml` and `values.schema.json` list them all.
 | `config.server.admin_port` | `7412` | Diagnostics port; also the container port. |
 | `config.server.graceful_shutdown_s` | `30` | Seconds in-flight requests get after SIGTERM. Other keys: `admin_bind`, `max_request_bytes`, `request_timeout_ms`, `startup_wait_s`, `tls_cert_file`, `tls_key_file`, `admin_tls`. |
 | `config.resp.enabled` | `false` | Enables the RESP2 listener and adds its port to the pod and the API Service. |
-| `config.resp.port` | `7411` | RESP2 port. Other keys: `bind`, `event_loop`, `io_threads`. |
+| `config.resp.port` | `7411` | RESP2 port. Other keys: `bind`, `event_loop`, `io_threads`, `tls`. |
 | `config.auth` | `{}` | Keys: `required`, `policy_epoch`. |
 | `config.storage` | `{}` | Keys: `backend`, `url`, `prefix`, `timeout_ms`, `pool_size`, `default_ttl_s`, `max_entry_bytes`, `max_namespace_bytes`, `lease_ttl_ms`, `read_consistency`, `bounded_staleness_ms`, `local_tier_bytes`, `response_cache`. |
 | `config.planner` | `{}` | Keys: `max_depth`, `max_nodes`, `max_parallel`, `max_replans`. |
 | `config.semantic` | `{}` | Keys: `enabled`, `embedder`, `embeddings_url`, `embedding_model`, `top_k`, `min_similarity`, `policy_file`, `require_condition_check`, `timeout_ms`. |
 | `config.inference` | `{}` | Keys: `engine`, `base_url`, `model`, `metrics_url`, `prefix_cache`, `isolate_by_scope`, `timeout_ms`, `max_tokens`, `prompt_revision`. |
 | `config.catalog` | `{}` | Keys: `file`. |
-| `config.limits` | `{}` | Keys: `max_concurrent`, `queue_limit`, `tenant_concurrent`, `tenant_rate_per_s`, `tenant_burst`, `max_query_bytes`, `conversation_ttl_s`, `preview_ttl_s`, `leaf_retries`, `wait_for_leader_ms`, `plan_memo_entries`, `trace_buffer_size`, `slowlog_buffer_size`. |
+| `config.limits` | `{}` | Keys: `max_concurrent`, `queue_limit`, `tenant_concurrent`, `tenant_rate_per_s`, `tenant_burst`, `enforcement`, `max_query_bytes`, `conversation_ttl_s`, `preview_ttl_s`, `leaf_retries`, `wait_for_leader_ms`, `plan_memo_entries`, `trace_buffer_size`, `slowlog_buffer_size`. |
 | `config.resources.max_memory` | `auto` | Process memory limit: `auto`, `"0"` or a size. |
 | `config.resources.cache_memory` | `auto` | Budget of the in-process store: `auto`, `"0"` or a size. |
 | `config.resources.cpu_threads` | `0` | `0`: the Go runtime follows the container CPU limit. Positive: fixed number of threads. |
@@ -466,6 +487,56 @@ Keys the chart sets itself, overriding values: `server.runtime_dir`
 (`/run/splicecache`, an emptyDir), `auth.credentials_file`,
 `auth.scope_secret_file`, `storage.backend` and `storage.url_file` (when a
 store server is configured), `inference.api_key_file`, `semantic.api_key_file`.
+
+#### Semantic policy file
+
+`config.semantic.policy_file` names an optional file that holds the frozen
+similarity settings in one reviewed place. The chart does not render it.
+Create it yourself, keep it in a ConfigMap and mount it:
+
+```yaml
+# semantic-policy.yaml
+version: 1
+min_similarity: 0.82
+top_k: 8
+require_condition_check: true
+# Groups of words your domain treats as the same. Each word is rewritten to
+# the first word of its group before comparison. A word may appear in one
+# group only. Write each group as a flow list, as shown.
+synonyms:
+  - [connection, link, session]
+  - [slower, longer, increased]
+tuned_on: "describe the data the threshold was tuned on"
+frozen_at: ""
+```
+
+```sh
+kubectl --namespace splicecache create configmap splicecache-semantic-policy \
+  --from-file=semantic-policy.yaml
+```
+
+```yaml
+config:
+  semantic:
+    policy_file: /etc/splicecache-policy/semantic-policy.yaml
+extraVolumes:
+  - name: semantic-policy
+    configMap:
+      name: splicecache-semantic-policy
+extraVolumeMounts:
+  - name: semantic-policy
+    mountPath: /etc/splicecache-policy
+    readOnly: true
+```
+
+The file accepts the keys `version`, `min_similarity`, `top_k`,
+`require_condition_check`, `synonyms`, `tuned_on` and `frozen_at`; the server
+rejects any other key. `min_similarity`, `top_k` and
+`require_condition_check` override the values under `config.semantic`.
+`synonyms` is a list of word lists with at least two words each; changing
+the groups starts a fresh candidate index. The chart cannot see changes of
+this ConfigMap: after editing it run
+`kubectl rollout restart deployment/splicecache`.
 
 `config.inference.base_url` is the base of an OpenAI-compatible API including
 its version path, for example `http://host:8000/v1`.
@@ -556,7 +627,7 @@ its version path, for example `http://host:8000/v1`.
 |---|---|---|
 | `service.type` | `ClusterIP` | Type of the API Service. |
 | `service.port` | `7410` | API Service port. |
-| `service.respPort` | `7411` | RESP2 Service port; only with `config.resp.enabled`. |
+| `service.respPort` | `7411` | RESP2 Service port; only with `config.resp.enabled`. Carries TLS with `config.resp.tls`. |
 | `service.annotations` | `{}` | Annotations of the API Service. |
 | `service.labels` | `{}` | Extra labels of the API Service. |
 | `diagnosticsService.port` | `7412` | Port of the diagnostics Service (always `ClusterIP`). |

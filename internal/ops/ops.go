@@ -268,6 +268,7 @@ type windowBucket struct {
 	stamp    atomic.Int64
 	requests atomic.Uint64
 	errors   atomic.Uint64
+	server   atomic.Uint64
 	eligible atomic.Uint64
 	reused   atomic.Uint64
 	computed atomic.Uint64
@@ -278,6 +279,7 @@ type windowBucket struct {
 func (b *windowBucket) reset() {
 	b.requests.Store(0)
 	b.errors.Store(0)
+	b.server.Store(0)
 	b.eligible.Store(0)
 	b.reused.Store(0)
 	b.computed.Store(0)
@@ -298,7 +300,8 @@ type Window struct {
 // Sample is one finished request.
 type Sample struct {
 	Duration                         time.Duration
-	Failed                           bool
+	Failed                           bool // any refused or failed request
+	ServerError                      bool // failed on the server's side (5xx)
 	Eligible, Reused, Computed, Join int
 }
 
@@ -313,6 +316,9 @@ func (w *Window) Record(now time.Time, s Sample) {
 		t.requests.Add(1)
 		if s.Failed {
 			t.errors.Add(1)
+		}
+		if s.ServerError {
+			t.server.Add(1)
 		}
 		t.eligible.Add(uint64(s.Eligible))
 		t.reused.Add(uint64(s.Reused))
@@ -342,8 +348,10 @@ func (w *Window) RecordBatch(now time.Time, batch *Batch) {
 type Summary struct {
 	WindowS       int      `json:"window_s"`
 	Requests      uint64   `json:"requests"`
-	Errors        uint64   `json:"errors"`
+	Errors        uint64   `json:"errors"` // every refused or failed request, as in the requests metric
 	ErrorRate     *float64 `json:"error_rate"`
+	ServerErrors  uint64   `json:"server_errors"` // the part of Errors that failed on the server's side (5xx)
+	ServerRate    *float64 `json:"server_error_rate"`
 	PerSecond     float64  `json:"requests_per_second"`
 	Eligible      uint64   `json:"eligible_nodes"`
 	Reused        uint64   `json:"reused_nodes"`
@@ -371,6 +379,7 @@ func (w *Window) Summarize(now time.Time, span time.Duration) Summary {
 	take := func(b *windowBucket) {
 		s.Requests += b.requests.Load()
 		s.Errors += b.errors.Load()
+		s.ServerErrors += b.server.Load()
 		s.Eligible += b.eligible.Load()
 		s.Reused += b.reused.Load()
 		s.Computed += b.computed.Load()
@@ -395,6 +404,7 @@ func (w *Window) Summarize(now time.Time, span time.Duration) Summary {
 		s.PerSecond = float64(int64(float64(s.Requests)/span.Seconds()*1000+0.5)) / 1000
 	}
 	s.ErrorRate = ratio(s.Errors, s.Requests)
+	s.ServerRate = ratio(s.ServerErrors, s.Requests)
 	s.NodeReuseRate = ratio(s.Reused, s.Eligible)
 	if hist.Count > 0 {
 		p50, p95, p99 := hist.Quantile(0.50), hist.Quantile(0.95), hist.Quantile(0.99)

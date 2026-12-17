@@ -88,6 +88,15 @@ store server itself) before copying. Move the backup off the host. Back up
 `splicecache.yaml`, `catalog.yaml`, `semantic-policy.yaml` and `secrets/`
 separately; note the value of `auth.policy_epoch` at the time of the backup.
 
+### With a store cluster
+
+Not rehearsed. In a cluster every node holds the namespaces whose slots it
+owns, so the steps above apply to each node, and the per-node copies are not
+taken at one instant. Since the mandatory step after a restore makes the
+cache start empty in any case (below), the dependable recovery for a cluster
+is the simple one: bring the cluster back, empty if need be, raise
+`auth.policy_epoch`, and re-apply source changes.
+
 ## Restoring
 
 Always restore into a **new, empty directory or volume**. Never copy a backup
@@ -190,7 +199,8 @@ anew and that the new generation starts empty.
 Be clear about the consequence: after the mandatory step the cache is
 **cold**. The restored entries are still in the store, unreachable, until
 they expire. A restore therefore brings the store server back to a
-consistent, working state; it does not bring back a warm cache. What must
+consistent, working state; it does not bring back a warm cache: a restore
+always starts with an empty cache. What must
 survive a disaster is the configuration, the catalog, the secrets and your
 record of source changes. The stored results can always be computed again.
 

@@ -63,8 +63,7 @@ func NewRemote(o RemoteOptions) (*Remote, error) {
 	}
 	c.timeout = o.Timeout
 	c.maxReply = o.MaxEntry*2 + 1<<20
-	c.idle = make(chan *rconn, o.PoolSize)
-	c.slots = make(chan struct{}, o.PoolSize)
+	c.poolSize = o.PoolSize
 	return &Remote{c: c, prefix: o.Prefix}, nil
 }
 
@@ -76,7 +75,7 @@ func (r *Remote) Close() error { r.c.close(); return nil }
 
 // Ping implements Store.
 func (r *Remote) Ping(ctx context.Context) error {
-	v, err := r.c.do(ctx, "PING")
+	v, err := r.c.do(ctx, "", "PING")
 	if err != nil {
 		return err
 	}
@@ -88,7 +87,7 @@ func (r *Remote) Ping(ctx context.Context) error {
 
 // Durability reports the persistence settings of the server.
 func (r *Remote) Durability(ctx context.Context) (string, error) {
-	vals, err := r.c.pipeline(ctx, [][]any{{"CONFIG", "GET", "appendonly"}, {"CONFIG", "GET", "appendfsync"}})
+	vals, err := r.c.pipeline(ctx, "", [][]any{{"CONFIG", "GET", "appendonly"}, {"CONFIG", "GET", "appendfsync"}})
 	if err != nil {
 		return "", err
 	}
@@ -106,7 +105,7 @@ func (r *Remote) p(scope string) string {
 	if _, ok := r.known.Load(scope); !ok {
 		r.known.Store(scope, struct{}{})
 		ctx, cancel := context.WithTimeout(context.Background(), r.c.timeout)
-		r.c.do(ctx, "SADD", r.prefix+":scopes", scope)
+		r.c.do(ctx, r.prefix+":scopes", "SADD", r.prefix+":scopes", scope)
 		cancel()
 	}
 	return r.prefix + ":{" + scope + "}:"
@@ -120,7 +119,7 @@ func (r *Remote) View(ctx context.Context, scope string, ids []string) (int64, [
 	for _, id := range ids {
 		cmds = append(cmds, []any{"HMGET", p + "source:" + id, "rev", "data"})
 	}
-	vals, err := r.c.pipeline(ctx, cmds)
+	vals, err := r.c.pipeline(ctx, p, cmds)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -159,7 +158,7 @@ func (r *Remote) Get(ctx context.Context, scope string, keys []string) ([]*Entry
 	for _, k := range keys {
 		cmd = append(cmd, p+"entry:"+k)
 	}
-	v, err := r.c.do(ctx, cmd...)
+	v, err := r.c.do(ctx, p, cmd...)
 	if err != nil {
 		return nil, err
 	}
@@ -379,7 +378,7 @@ func (r *Remote) Publish(ctx context.Context, scope string, e *Entry, c Cond) (s
 	for _, d := range c.Deps {
 		args = append(args, d.Key, d.Digest)
 	}
-	v, err := r.c.eval(ctx, publishScript, args...)
+	v, err := r.c.eval(ctx, r.p(scope), publishScript, args...)
 	if err != nil {
 		return "", err
 	}
@@ -403,7 +402,7 @@ func (r *Remote) Delete(ctx context.Context, scope string, keys []string) (int, 
 	for _, k := range keys {
 		args = append(args, k)
 	}
-	v, err := r.c.eval(ctx, removeScript, args...)
+	v, err := r.c.eval(ctx, r.p(scope), removeScript, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -416,7 +415,7 @@ func (r *Remote) SetSource(ctx context.Context, scope, id string, data []byte, b
 	if _, err := source.NewRow(id, 1, data); err != nil {
 		return 0, err
 	}
-	v, err := r.c.eval(ctx, setSourceScript, r.p(scope), id, data, base)
+	v, err := r.c.eval(ctx, r.p(scope), setSourceScript, r.p(scope), id, data, base)
 	if err != nil {
 		return 0, err
 	}
@@ -428,7 +427,7 @@ func (r *Remote) members(ctx context.Context, key string, limit int) ([]string, 
 	var out []string
 	cursor := "0"
 	for {
-		v, err := r.c.do(ctx, "SSCAN", key, cursor, "COUNT", 500)
+		v, err := r.c.do(ctx, key, "SSCAN", key, cursor, "COUNT", 500)
 		if err != nil {
 			return nil, err
 		}
@@ -459,7 +458,7 @@ func (r *Remote) Parents(ctx context.Context, scope, key string) ([]string, erro
 
 // BumpEpoch implements Store.
 func (r *Remote) BumpEpoch(ctx context.Context, scope string) (int64, error) {
-	v, err := r.c.eval(ctx, epochScript, r.p(scope))
+	v, err := r.c.eval(ctx, r.p(scope), epochScript, r.p(scope))
 	if err != nil {
 		return 0, err
 	}
@@ -469,7 +468,7 @@ func (r *Remote) BumpEpoch(ctx context.Context, scope string) (int64, error) {
 
 // Acquire implements Store.
 func (r *Remote) Acquire(ctx context.Context, scope, key, owner string, ttl time.Duration) (int64, bool, error) {
-	v, err := r.c.eval(ctx, acquireScript, r.p(scope), key, owner, ttl.Milliseconds())
+	v, err := r.c.eval(ctx, r.p(scope), acquireScript, r.p(scope), key, owner, ttl.Milliseconds())
 	if err != nil {
 		return 0, false, err
 	}
@@ -481,9 +480,68 @@ func (r *Remote) Acquire(ctx context.Context, scope, key, owner string, ttl time
 	return token, held == 1, nil
 }
 
+// ARGV: key, id, until_ms, now_ms, limit
+var admitScript = newScript(`
+local k, id, untilms, now, limit = ARGV[1], ARGV[2], tonumber(ARGV[3]), tonumber(ARGV[4]), tonumber(ARGV[5])
+db.call('ZREMRANGEBYSCORE', k, '-inf', now)
+if not db.call('ZSCORE', k, id) and db.call('ZCARD', k) >= limit then return 0 end
+db.call('ZADD', k, untilms, id)
+local keep = untilms - now + 1000
+if db.call('PTTL', k) < keep then db.call('PEXPIRE', k, keep) end
+return 1
+`)
+
+// ARGV: key, rate per second, burst, now_ms
+var takeScript = newScript(`
+local k, rate, burst, now = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
+local v = db.call('HMGET', k, 'tokens', 'at')
+local tokens, at = tonumber(v[1]), tonumber(v[2])
+if not tokens then tokens, at = burst, now end
+if now > at then
+  tokens = math.min(burst, tokens + (now - at) * rate / 1000)
+  at = now
+end
+local ok = 0
+if tokens >= 1 then tokens = tokens - 1; ok = 1 end
+db.call('HSET', k, 'tokens', tostring(tokens), 'at', at)
+db.call('PEXPIRE', k, math.ceil(burst / rate * 1000) + 1000)
+return ok
+`)
+
+func (r *Remote) limitKey(key, kind string) string { return r.prefix + ":{" + key + "}:" + kind }
+
+// Admit implements Store.
+func (r *Remote) Admit(ctx context.Context, key, id string, limit int, untilMs int64) (bool, error) {
+	k := r.limitKey(key, "admit")
+	v, err := r.c.eval(ctx, k, admitScript, k, id, untilMs, NowMs(), limit)
+	if err != nil {
+		return false, err
+	}
+	n, _ := v.AsInt()
+	return n == 1, nil
+}
+
+// Leave implements Store.
+func (r *Remote) Leave(ctx context.Context, key, id string) error {
+	k := r.limitKey(key, "admit")
+	_, err := r.c.do(ctx, k, "ZREM", k, id)
+	return err
+}
+
+// Take implements Store.
+func (r *Remote) Take(ctx context.Context, key string, rate, burst float64) (bool, error) {
+	k := r.limitKey(key, "rate")
+	v, err := r.c.eval(ctx, k, takeScript, k, strconv.FormatFloat(rate, 'f', -1, 64), strconv.FormatFloat(burst, 'f', -1, 64), NowMs())
+	if err != nil {
+		return false, err
+	}
+	n, _ := v.AsInt()
+	return n == 1, nil
+}
+
 // Renew implements Store.
 func (r *Remote) Renew(ctx context.Context, scope, key, owner string, token int64, ttl time.Duration) (bool, error) {
-	v, err := r.c.eval(ctx, renewScript, r.p(scope), key, owner+":"+strconv.FormatInt(token, 10), ttl.Milliseconds())
+	v, err := r.c.eval(ctx, r.p(scope), renewScript, r.p(scope), key, owner+":"+strconv.FormatInt(token, 10), ttl.Milliseconds())
 	if err != nil {
 		return false, err
 	}
@@ -493,19 +551,19 @@ func (r *Remote) Renew(ctx context.Context, scope, key, owner string, token int6
 
 // Release implements Store.
 func (r *Remote) Release(ctx context.Context, scope, key, owner string, token int64) error {
-	_, err := r.c.eval(ctx, releaseScript, r.p(scope), key, owner+":"+strconv.FormatInt(token, 10))
+	_, err := r.c.eval(ctx, r.p(scope), releaseScript, r.p(scope), key, owner+":"+strconv.FormatInt(token, 10))
 	return err
 }
 
 // PutBlob implements Store.
 func (r *Remote) PutBlob(ctx context.Context, scope, kind, id string, data []byte, ttl time.Duration) error {
-	_, err := r.c.do(ctx, "SET", r.p(scope)+kind+":"+id, data, "PX", ttl.Milliseconds())
+	_, err := r.c.do(ctx, r.p(scope), "SET", r.p(scope)+kind+":"+id, data, "PX", ttl.Milliseconds())
 	return err
 }
 
 // GetBlob implements Store.
 func (r *Remote) GetBlob(ctx context.Context, scope, kind, id string) ([]byte, error) {
-	v, err := r.c.do(ctx, "GET", r.p(scope)+kind+":"+id)
+	v, err := r.c.do(ctx, r.p(scope), "GET", r.p(scope)+kind+":"+id)
 	if err != nil || v.Null {
 		return nil, err
 	}
@@ -514,13 +572,13 @@ func (r *Remote) GetBlob(ctx context.Context, scope, kind, id string) ([]byte, e
 
 // DelBlob implements Store.
 func (r *Remote) DelBlob(ctx context.Context, scope, kind, id string) error {
-	_, err := r.c.do(ctx, "DEL", r.p(scope)+kind+":"+id)
+	_, err := r.c.do(ctx, r.p(scope), "DEL", r.p(scope)+kind+":"+id)
 	return err
 }
 
 // Usage implements Store.
 func (r *Remote) Usage(ctx context.Context, scope string) (int64, int64, error) {
-	v, err := r.c.do(ctx, "HMGET", r.p(scope)+"usage", "bytes", "entries")
+	v, err := r.c.do(ctx, r.p(scope), "HMGET", r.p(scope)+"usage", "bytes", "entries")
 	if err != nil {
 		return 0, 0, err
 	}
@@ -537,7 +595,7 @@ func (r *Remote) Usage(ctx context.Context, scope string) (int64, int64, error) 
 func (r *Remote) Sweep(ctx context.Context, scope string, maxBytes int64) (int, int, error) {
 	expired, evicted := 0, 0
 	for round := 0; round < 50; round++ {
-		v, err := r.c.eval(ctx, sweepScript, r.p(scope), NowMs(), maxBytes, 200)
+		v, err := r.c.eval(ctx, r.p(scope), sweepScript, r.p(scope), NowMs(), maxBytes, 200)
 		if err != nil {
 			return expired, evicted, err
 		}
@@ -560,7 +618,7 @@ func (r *Remote) Scan(ctx context.Context, scope, cursor string, n int) ([]*Entr
 	if cursor == "" {
 		cursor = "0"
 	}
-	v, err := r.c.do(ctx, "ZSCAN", r.p(scope)+"exp", cursor, "COUNT", n)
+	v, err := r.c.do(ctx, r.p(scope), "ZSCAN", r.p(scope)+"exp", cursor, "COUNT", n)
 	if err != nil {
 		return nil, "", err
 	}

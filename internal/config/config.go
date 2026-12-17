@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/snclabs/splice-cache/internal/verify"
 	"github.com/snclabs/splice-cache/internal/version"
 	"github.com/snclabs/splice-cache/internal/yamlite"
 )
@@ -66,6 +67,7 @@ type Resp struct {
 	Port      int    `yaml:"port"`
 	EventLoop string `yaml:"event_loop"` // auto: readiness-driven I/O threads where the platform has them; off: one goroutine per connection
 	IOThreads int    `yaml:"io_threads"` // 0: chosen from the CPU count
+	TLS       bool   `yaml:"tls"`        // serve the listener over TLS with the server certificate
 }
 
 // Auth holds authentication settings.
@@ -114,6 +116,9 @@ type Semantic struct {
 	PolicyFile            string  `yaml:"policy_file"`
 	RequireConditionCheck bool    `yaml:"require_condition_check"`
 	TimeoutMs             int     `yaml:"timeout_ms"`
+	// Synonyms are groups of words declared equivalent, read from the
+	// policy file together with the threshold they were tuned with.
+	Synonyms [][]string `yaml:"-"`
 }
 
 // Inference holds model engine settings.
@@ -137,19 +142,23 @@ type Catalog struct {
 
 // Limits bounds what one caller may consume.
 type Limits struct {
-	MaxConcurrent     int `yaml:"max_concurrent"`
-	QueueLimit        int `yaml:"queue_limit"`
-	TenantConcurrent  int `yaml:"tenant_concurrent"`
-	TenantRatePerS    int `yaml:"tenant_rate_per_s"`
-	TenantBurst       int `yaml:"tenant_burst"`
-	MaxQueryBytes     int `yaml:"max_query_bytes"`
-	ConversationTTLS  int `yaml:"conversation_ttl_s"`
-	PreviewTTLS       int `yaml:"preview_ttl_s"`
-	LeafRetries       int `yaml:"leaf_retries"`
-	WaitForLeaderMs   int `yaml:"wait_for_leader_ms"`
-	PlanMemoEntries   int `yaml:"plan_memo_entries"`
-	TraceBufferSize   int `yaml:"trace_buffer_size"`
-	SlowlogBufferSize int `yaml:"slowlog_buffer_size"`
+	MaxConcurrent    int `yaml:"max_concurrent"`
+	QueueLimit       int `yaml:"queue_limit"`
+	TenantConcurrent int `yaml:"tenant_concurrent"`
+	TenantRatePerS   int `yaml:"tenant_rate_per_s"`
+	TenantBurst      int `yaml:"tenant_burst"`
+	// Enforcement says where tenant limits are counted: "server" (each
+	// server on its own), "cluster" (in the store, shared by every server
+	// using it) or "auto" (cluster with a remote store, server otherwise).
+	Enforcement       string `yaml:"enforcement"`
+	MaxQueryBytes     int    `yaml:"max_query_bytes"`
+	ConversationTTLS  int    `yaml:"conversation_ttl_s"`
+	PreviewTTLS       int    `yaml:"preview_ttl_s"`
+	LeafRetries       int    `yaml:"leaf_retries"`
+	WaitForLeaderMs   int    `yaml:"wait_for_leader_ms"`
+	PlanMemoEntries   int    `yaml:"plan_memo_entries"`
+	TraceBufferSize   int    `yaml:"trace_buffer_size"`
+	SlowlogBufferSize int    `yaml:"slowlog_buffer_size"`
 }
 
 // Resources caps what the process itself may consume. Sizes accept a unit
@@ -265,7 +274,7 @@ func Defaults(mode string) Config {
 		},
 		Limits: Limits{
 			MaxConcurrent: 256, QueueLimit: 1024, TenantConcurrent: 64, TenantRatePerS: 0, TenantBurst: 0,
-			MaxQueryBytes: 8192, ConversationTTLS: 1800, PreviewTTLS: 120,
+			MaxQueryBytes: 8192, ConversationTTLS: 1800, PreviewTTLS: 120, Enforcement: "auto",
 			LeafRetries: 1, WaitForLeaderMs: 10000, PlanMemoEntries: 65536, TraceBufferSize: 8192, SlowlogBufferSize: 128,
 		},
 		Resources: Resources{
@@ -569,6 +578,9 @@ func (c *Config) Validate() []Problem {
 	if c.Planner.MaxReplans < 0 || c.Planner.MaxReplans > 5 {
 		add("planner.max_replans", "must be between 0 and 5", "")
 	}
+	if c.Resp.TLS && c.Server.TLSCertFile == "" {
+		add("resp.tls", "needs server.tls_cert_file and server.tls_key_file", "")
+	}
 	if c.Server.AdminTLS && c.Server.TLSCertFile == "" {
 		add("server.admin_tls", "needs server.tls_cert_file and server.tls_key_file", "")
 	}
@@ -590,6 +602,14 @@ func (c *Config) Validate() []Problem {
 		}
 	default:
 		add("storage.backend", fmt.Sprintf("unknown backend %q", c.Storage.Backend), "use memory or remote")
+	}
+	switch c.Limits.Enforcement {
+	case "auto", "server", "cluster":
+	default:
+		add("limits.enforcement", fmt.Sprintf("unknown value %q", c.Limits.Enforcement), "use auto, server or cluster")
+	}
+	if c.Limits.Enforcement == "cluster" && c.Storage.Backend == "memory" {
+		warn("limits.enforcement", "cluster enforcement needs a shared store; with the in-process store each server counts on its own")
 	}
 	if c.Resp.EventLoop != "auto" && c.Resp.EventLoop != "off" {
 		add("resp.event_loop", fmt.Sprintf("unknown value %q", c.Resp.EventLoop), "use auto or off")
@@ -731,7 +751,7 @@ var Reloadable = []string{
 	"planner.max_parallel", "planner.max_nodes", "planner.max_depth", "planner.max_replans",
 	"semantic.top_k", "semantic.min_similarity",
 	"limits.queue_limit", "limits.tenant_concurrent", "limits.tenant_rate_per_s",
-	"limits.tenant_burst", "limits.max_query_bytes", "limits.leaf_retries", "limits.wait_for_leader_ms",
+	"limits.tenant_burst", "limits.enforcement", "limits.max_query_bytes", "limits.leaf_retries", "limits.wait_for_leader_ms",
 	"observability.log_raw_queries", "observability.slowlog_ms", "observability.trace_ttl_s", "observability.verify_sample_rate",
 	"server.request_timeout_ms", "resources.max_entries_per_namespace", "resources.max_namespaces",
 }
@@ -781,6 +801,11 @@ func MergeReloadable(cur, next *Config) (*Config, []string, []string) {
 			applied = append(applied, k)
 		}
 	}
+	// Synonyms come from the policy file, not from a configuration key.
+	if !reflect.DeepEqual(cur.Semantic.Synonyms, next.Semantic.Synonyms) {
+		merged.Semantic.Synonyms = next.Semantic.Synonyms
+		applied = append(applied, "semantic.synonyms")
+	}
 	sort.Strings(applied)
 	sort.Strings(restart)
 	return &merged, applied, restart
@@ -808,6 +833,31 @@ func ApplySemanticPolicy(c *Config) error {
 			f, _ := fieldByKey(reflect.ValueOf(&c.Semantic).Elem(), k)
 			if p := assign(f, val, "semantic."+k); p != nil {
 				return fmt.Errorf("%s", p.String())
+			}
+		case "synonyms":
+			groups, ok := val.([]any)
+			if !ok && val != nil {
+				return fmt.Errorf("synonyms must be a list of word lists")
+			}
+			c.Semantic.Synonyms = nil
+			for i, g := range groups {
+				words, ok := g.([]any)
+				if !ok || len(words) < 2 {
+					return fmt.Errorf("synonym group %d must list at least two words", i+1)
+				}
+				var group []string
+				for _, w := range words {
+					str, ok := w.(string)
+					if !ok || strings.TrimSpace(str) == "" {
+						return fmt.Errorf("synonym group %d holds something that is not a word", i+1)
+					}
+					group = append(group, str)
+				}
+				c.Semantic.Synonyms = append(c.Semantic.Synonyms, group)
+			}
+			// The same rules the server applies: refuse now, not on first use.
+			if _, err := verify.NewSynonyms(c.Semantic.Synonyms); err != nil {
+				return err
 			}
 		case "version", "tuned_on", "frozen_at":
 		default:

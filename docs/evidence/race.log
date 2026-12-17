@@ -1,0 +1,11 @@
+ok  	github.com/snclabs/splice-cache/internal/api	17.687s
+ok  	github.com/snclabs/splice-cache/internal/canon	1.013s
+ok  	github.com/snclabs/splice-cache/internal/config	1.049s
+ok  	github.com/snclabs/splice-cache/internal/core	17.162s
+ok  	github.com/snclabs/splice-cache/internal/ops	1.017s
+ok  	github.com/snclabs/splice-cache/internal/planner	1.030s
+ok  	github.com/snclabs/splice-cache/internal/resp	1.042s
+ok  	github.com/snclabs/splice-cache/internal/scaffold	1.048s
+ok  	github.com/snclabs/splice-cache/internal/store	11.200s
+ok  	github.com/snclabs/splice-cache/internal/verify	1.015s
+ok  	github.com/snclabs/splice-cache/internal/yamlite	1.015s

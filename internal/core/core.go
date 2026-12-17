@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/snclabs/splice-cache/internal/cache"
+	"github.com/snclabs/splice-cache/internal/canon"
 	"github.com/snclabs/splice-cache/internal/config"
 	"github.com/snclabs/splice-cache/internal/engine"
 	"github.com/snclabs/splice-cache/internal/graph"
@@ -22,6 +23,7 @@ import (
 	"github.com/snclabs/splice-cache/internal/semantic"
 	"github.com/snclabs/splice-cache/internal/source"
 	"github.com/snclabs/splice-cache/internal/store"
+	"github.com/snclabs/splice-cache/internal/verify"
 )
 
 // Role orders what a caller may do.
@@ -166,6 +168,8 @@ type Service struct {
 
 	verifySeq  atomic.Uint64 // every request that could be sampled counts here once
 	verifyOwed atomic.Int64  // samples the fast path handed to the full path
+	tenantLoad sync.Map      // tenant -> *atomic.Int64, computations running in this process
+	synonyms   atomic.Pointer[synonymsFor]
 	counterMu  sync.RWMutex
 	counters   map[counterKey]*atomic.Uint64
 	nodeExact  *atomic.Uint64
@@ -265,6 +269,55 @@ func (s *Service) sampled(cfg *config.Config) bool {
 		}
 	}
 	return s.verifySeq.Add(1)%n == 0
+}
+
+type synonymsFor struct {
+	cfg *config.Config
+	syn *verify.Synonyms
+}
+
+// synonymsOf returns the declared synonyms of a configuration, built once
+// per configuration.
+func (s *Service) synonymsOf(cfg *config.Config) *verify.Synonyms {
+	if cur := s.synonyms.Load(); cur != nil && cur.cfg == cfg {
+		return cur.syn
+	}
+	syn, err := verify.NewSynonyms(cfg.Semantic.Synonyms)
+	if err != nil {
+		if s.Log != nil {
+			s.Log.Error("synonyms ignored", "error", err.Error())
+		}
+		syn, _ = verify.NewSynonyms(nil)
+	}
+	s.synonyms.Store(&synonymsFor{cfg, syn})
+	return syn
+}
+
+// embedIdentity names the vector space of the index: the embedding model and
+// the synonyms texts are rewritten with before embedding.
+func (s *Service) embedIdentity(cfg *config.Config) string {
+	id := s.embedModel()
+	if d := s.synonymsOf(cfg).Digest(); d != "" {
+		id += "#" + d
+	}
+	return id
+}
+
+// sharedLimits reports whether tenant limits are counted in the store, so
+// that every server using the store shares them.
+func (s *Service) sharedLimits(cfg *config.Config) bool {
+	switch cfg.Limits.Enforcement {
+	case "cluster":
+		return true
+	case "server":
+		return false
+	}
+	return !s.local
+}
+
+// tenantKey names a tenant in the store without revealing its name.
+func (s *Service) tenantKey(tenant string) string {
+	return "tenant:" + canon.MAC(s.secret, []any{"tenant-limits", tenant})[:24]
 }
 
 func (s *Service) newID(prefix string) string {
@@ -389,8 +442,6 @@ func (b *tokenBucket) take(rate, burst float64, now time.Time) bool {
 	return true
 }
 
-var tenantLoad sync.Map // tenant -> *atomic.Int64
-
 func (s *Service) scopeFor(p *Principal, namespace string) (*scopeState, *Error) {
 	cfg := s.Config()
 	// Deriving a scope id costs a keyed hash; a principal resolves the same
@@ -410,7 +461,7 @@ func (s *Service) scopeFor(p *Principal, namespace string) (*scopeState, *Error)
 		if int(s.nScopes.Load()) >= cfg.Resources.MaxNamespaces {
 			return nil, errf(429, "NAMESPACE_LIMIT", false, "this server already tracks %d namespaces", cfg.Resources.MaxNamespaces)
 		}
-		load, _ := tenantLoad.LoadOrStore(p.Tenant, new(atomic.Int64))
+		load, _ := s.tenantLoad.LoadOrStore(p.Tenant, new(atomic.Int64))
 		sc = &scopeState{id: id, namespace: namespace, tenant: p.Tenant, plans: map[string]*compiled{},
 			tenantInFlight: load.(*atomic.Int64), bucket: &tokenBucket{}, owner: s}
 		if m, ok := s.Store.(*store.Memory); ok {

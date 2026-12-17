@@ -260,6 +260,8 @@ jobs:
         run: |
           sh scripts/build.sh
           sh scripts/e2e-standard.sh
+      - name: Two server processes sharing one store server
+        run: sh scripts/e2e-two-servers.sh
 
   smoke-unix:
     name: smoke (${{ matrix.os }})

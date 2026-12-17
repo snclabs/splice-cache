@@ -164,6 +164,9 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 256
+            },
+            "tls": {
+              "type": "boolean"
             }
           },
           "additionalProperties": false
@@ -388,6 +391,14 @@
             },
             "tenant_burst": {
               "type": "integer"
+            },
+            "enforcement": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "server",
+                "cluster"
+              ]
             },
             "max_query_bytes": {
               "type": "integer"

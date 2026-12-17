@@ -132,6 +132,8 @@ Costs in both modes:
   `TestAssembledAnswerIsReusedOnlyWhileItsEntriesStand`: copies are not used
   after a source change, an expiry or a namespace invalidation.
 - `internal/core/accept_test.go`, `TestExpiryIsAbsolute`.
-- `bounded` has no dedicated test in this version. Its staleness bound is
-  enforced by the comparisons in `rowsFor` (`internal/core/core.go`) and
+- `internal/core/remote_test.go`, `TestReadConsistency`: with `bounded`, a
+  price changed through another server is served once the staleness bound has
+  passed; with `strict`, the next request already sees it. The bound itself
+  is enforced by the comparisons in `rowsFor` (`internal/core/core.go`) and
   `Local.AppendAnswer` (`internal/core/local.go`).

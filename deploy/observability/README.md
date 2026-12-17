@@ -29,10 +29,10 @@ Counters:
 | Metric | Labels | Meaning |
 |---|---|---|
 | `splicecache_requests_total` | `interface`, `status` | Requests by interface and cache outcome. `status` is `full`, `partial`, `miss`, `bypass` or `error`. |
-| `splicecache_nodes_total` | `action` | Plan nodes by how they were satisfied: `reuse_exact`, `reuse_semantic`, `compute`, `join`, `aggregate`. |
+| `splicecache_nodes_total` | `action` | Plan nodes by how they were satisfied: `reuse_exact`, `reuse_semantic`, `compute`, `join`, `aggregate`, `compute_unowned`. `compute_unowned` means another server owned the computation and was slow, so this server computed the result itself; the request is answered and the result is not stored. |
 | `splicecache_reuse_rejected_total` | `reason` | Reuse candidates rejected, by reason. |
 | `splicecache_reuse_verified_total` | `kind`, `outcome` | Reused results recomputed as a sample and compared. `kind` is `exact` or `semantic`; `outcome` is `match` or `mismatch`. Counted only when `observability.verify_sample_rate` is above 0. |
-| `splicecache_store_errors_total` | `op` | Store operations that failed, by operation. |
+| `splicecache_store_errors_total` | `op` | Store operations that failed, by operation. `op="publish"` is a failed write of a result. `op="limits"` means shared tenant limits could not be counted in the store; the server counted on its own for that request. |
 | `splicecache_publish_refused_total` | `reason` | Results not published because a condition no longer held. |
 | `splicecache_engine_calls_total` | `kind`, `outcome` | Model and embedding calls. |
 | `splicecache_entries_removed_total` | `cause` | Entries removed: `expired`, `evicted` (by housekeeping), `evicted_on_write` (to make room for a new result in a full namespace), `invalidated`, `source_updated`. |
@@ -93,6 +93,11 @@ before relying on them. In particular:
 - The reuse rejection alert compares against the previous 6 hours, so its
   baseline is unreliable until Prometheus has collected a few hours of data.
 
+`SpliceCacheStoreErrors` covers every `op`, including `limits`: while it
+fires for `limits`, tenant limits are enforced per server instead of across
+the deployment. There is no alert on `compute_unowned`; the dashboard shows
+its rate.
+
 Not covered: there is no metric for index rebuild lag today. The degraded
 dependency alert and the reuse rejection alert are the signals available for
 an index that is stale or unusable.
@@ -113,8 +118,8 @@ Panels:
 - Requests: rate by cache status, latency (p50, p95, p99 from the histogram),
   in flight and queued, rate by interface.
 - Reuse: plan nodes by action, node reuse ratio, reuse rejections by reason,
-  reuse verification by outcome, model tokens (cached and prompt) and the
-  cached share.
+  reuse verification by outcome, computations without ownership
+  (`compute_unowned`), model tokens (cached and prompt) and the cached share.
 - Store: store errors by operation, publish refusals by reason, entries
   removed by cause, cache bytes, index vectors and scopes.
 - Dependencies and access: degraded dependencies, model and embedding calls,

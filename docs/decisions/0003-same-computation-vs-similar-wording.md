@@ -95,7 +95,8 @@ by a **binding** (`bindingOf` in `internal/core/ask.go`): a hash over
 - the source ids with their revisions,
 - the model revision and the prompt revision, for model-bound operations,
 - the context document, when one was given,
-- the index layout version and the embedding model name.
+- the index layout version, the embedding model name and a digest of the
+  declared synonyms (see "Declared synonyms" below).
 
 A search looks at exactly one partition. A candidate from another tenant,
 access group or namespace, about another document, computed from another
@@ -134,7 +135,35 @@ The last row is the catch-all. A word present on one side only may be the
 subject, the object or a qualifier of the question, and the rules cannot tell
 which, so any such difference refuses the reuse. What a candidate may differ
 in and still pass is therefore narrow: particles, filler words, word order
-and repetition.
+and repetition - and words an operator has declared equivalent.
+
+### Declared synonyms
+
+The strictness of the content-word rule can be relaxed in one way only: by
+declaration. The policy file (`semantic.policy_file`) may hold a key
+`synonyms`, a list of word groups such as `[연결, 접속]`
+(`verify.Synonyms`). The first word of a group is the spelling the others
+are rewritten to; a word may belong to one group only; each member must be a
+single word. A list that breaks these rules (a group of one, a word in two
+groups) is refused when the policy file is read, at start and on
+`config reload`. A reload applies a changed list and reports it as
+`semantic.synonyms` among the applied settings.
+
+- The free text of a request is rewritten with the groups (`Rewrite`, which
+  keeps a particle attached to a word) **before it is embedded** and **before
+  its signature is read**; the stored text of a candidate is rewritten the
+  same way before its signature is read. Equivalent wordings therefore meet
+  as the same text.
+- A digest of the declared groups is part of the identity of the vector space
+  (`embedIdentity`), which is part of the binding. Changing the declaration
+  starts new partitions: vectors made under another declaration are never
+  compared with new ones.
+- The exact key is not affected. It is still derived from the text as asked,
+  so a declared-equivalent wording reaches the stored result through the
+  candidate path (`reason: semantic`), not through the exact key.
+- Nothing is inferred. Two words are equivalent only if someone wrote them
+  into the file; an embedding service that considers them close changes
+  nothing.
 
 ### Layer 5: the entry itself
 
@@ -186,6 +215,14 @@ default threshold of 0.82 none of them is a candidate, and the re-wording is
 simply computed again (a false miss). The fourth row is a valid re-wording
 that the content-word rule refuses: the cost of the catch-all.
 
+The fourth row again, on a demo server with the default threshold and a
+policy file that declares `[연결, 접속]` and `[길어진, 늘어난]` as synonyms
+(`TestDeclaredSynonymsAllowEquivalentWording`): the request text is rewritten
+to the stored wording before it is embedded, the similarity is 1, the
+signatures are equal, and the stored result is reused (`reason: semantic`).
+The same wording about `beta` instead of `alpha` is still computed, because
+that word was not declared equivalent to anything.
+
 A pair that differs only in a subject written in Hangul, on a demo server
 with default settings (`TestSimilarWordingWithAnotherSubjectIsNotReused`):
 after `doc:ops-note-1 에서 주문 서비스 응답이 느려진 원인을 알려줘` (order
@@ -212,11 +249,14 @@ Costs and limits:
   incidentally, or replaces any content word with a synonym will not match.
   That is the intended direction of error: it may refuse a valid reuse; it
   should not allow an invalid one.
-- **Synonym-level re-wording is not reused, whatever the embedder.** An
+- **Synonym-level re-wording is reused only for declared synonyms.** An
   embedding service can nominate a candidate that says the same thing in
-  other words, but the content-word rule then rejects it
-  (`wording_differs`). In this version similarity therefore widens reuse
-  only to differences in particles, fillers and word order.
+  other words, but the content-word rule rejects it (`wording_differs`)
+  unless the differing words were declared equivalent in the policy file.
+  Without declarations, similarity widens reuse only to differences in
+  particles, fillers and word order. The list is the operator's to maintain,
+  and a wrong declaration (two words that are not equivalent in every
+  question) allows exactly the invalid reuse this record is about.
 - **The rules are still rules.** Equality of content words is a strong
   filter, not a proof of equal meaning. Particle removal is a suffix rule
   and can strip the last syllable of a word that merely ends like a
@@ -257,6 +297,13 @@ Costs and limits:
   `TestSimilarWordingWithAnotherSubjectIsNotReused` (default threshold; a
   question about another subject written in Hangul is computed, and any
   rejection recorded is `wording_differs`).
-- `internal/config/config_test.go`: `TestSemanticPolicyFile`.
+- `internal/core/accept_test.go`:
+  `TestDeclaredSynonymsAllowEquivalentWording` (a wording with declared
+  synonyms is reused; without the declaration it is computed; an undeclared
+  difference is still computed).
+- `internal/verify/verify_test.go`: `TestSignatureConditions`,
+  `TestSynonymsRewrite`.
+- `internal/config/config_test.go`: `TestSemanticPolicyFile`,
+  `TestSynonymsInPolicyFile`.
 - Acceptance record T06: PASS for the mechanism with the built-in embedder;
   NOT_RUN with an embedding service (`../evidence/acceptance.md`).

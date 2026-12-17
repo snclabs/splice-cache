@@ -15,6 +15,12 @@ splicecache-cli doctor            # configuration, secrets, store write and read
 splicecache-cli stats             # errors, reuse, in flight and queued, degraded dependencies
 ```
 
+`stats` prints two error figures, for example `errors 40.0% (server 0.0%)`.
+The first counts every refused or failed request, including questions that
+needed clarification and requests over a limit; the second counts only
+failures on the server's side (5xx). A high first figure with a low second
+one points at callers or limits, not at the server.
+
 Exit codes of the CLI: 0 ok, 2 bad arguments or configuration, 3 permission
 denied, 4 dependency unavailable, 5 timeout, 6 validation failed.
 
@@ -40,7 +46,10 @@ splicecache-cli doctor
 
 `store reachable` and `store write and read` name the failure. Look at the
 store server itself: is it running, does the URL in `storage.url_file` point
-at it, is the password right, is the network path open.
+at it, is the password right, is the network path open. With a store cluster
+the server follows the cluster's redirections on its own, but it needs every
+node that owns slots to be reachable from the server, and `doctor` reads the
+durability settings of the node named in the URL only.
 
 **Act.** Bring the store server back. The server reconnects on its own;
 nothing needs restarting. Confirm with a question whose results were stored
@@ -139,7 +148,11 @@ expected a limit, set `resources.max_memory` explicitly; see
 
 **Busy refusals.** 429 `SERVER_BUSY`, `TENANT_BUSY` and `RATE_LIMITED` are
 limits doing their job. `stats` shows `in flight` and `queued`. Find which
-tenant produces the load before raising a limit.
+tenant produces the load before raising a limit. With a store server the
+tenant limits are shared by all servers (`limits.enforcement`); if
+`splicecache_store_errors_total{op="limits"}` rises, the store could not
+count and each server is counting on its own, so a tenant may get more than
+its allowance until the store recovers.
 
 ## 5. Requests are slow
 
@@ -175,11 +188,21 @@ revisions), `lookup`, `semantic`, `compute`, `assemble`. Times are UTC.
 |---|---|---|
 | `view`, `lookup` | the store server or the network to it | its latency; `storage.timeout_ms`; with `read_consistency: strict` every request makes at least one round trip |
 | `semantic` | the embedding service | `doctor` (embedding); `semantic.timeout_ms` |
-| `compute` | the computation itself, usually a model call, or waiting for another server that owns it | the engine; `limits.wait_for_leader_ms` |
+| `compute` | the computation itself, usually a model call, or waiting for another server that owns it | the engine; nodes in `explain`: `join` with reason `other_server` means the result came from the owner, `compute` with reason `owner_slow` means the wait ran out |
 | `plan` | a question no built-in rule covers, planned by the model | the engine |
 
 Also check `queued` in `stats`: requests waiting for a computation slot are
 slow without any stage being slow.
+
+**A slow owner.** When another server owns a computation and does not finish
+within `limits.wait_for_leader_ms` (default 10 seconds), the waiting request
+computes the result itself and answers without storing it: `explain` shows
+the node as `compute` with reason `owner_slow`, and
+`splicecache_nodes_total{action="compute_unowned"}` counts it. Requests are
+not failed, but each of them pays the wait plus the computation, and nothing
+is stored until the owner finishes or its ownership ends (it stops renewing
+after `server.request_timeout_ms`). A rising count means one server is stuck
+or much slower than the others: find it in its own slow log and log.
 
 To lower the threshold while investigating, change `observability.slowlog_ms`
 in the file and run `splicecache-cli config reload`.
@@ -237,8 +260,10 @@ Work from the request, not from the question.
 6. If a `reuse semantic` node was the cause, the candidate passed the
    similarity threshold and the condition check (numbers, negation, aspect,
    names, time, direction, remaining content words) although it should not
-   have. Raise `semantic.min_similarity`, or set `semantic.enabled: false`
-   until the case is understood, and keep the two questions as a test case.
+   have. If a declared synonym group made the two wordings meet, remove the
+   word from the group in the policy file and restart. Otherwise raise
+   `semantic.min_similarity`, or set `semantic.enabled: false` until the case
+   is understood, and keep the two questions as a test case.
 
 **Standing check.** `observability.verify_sample_rate: N` (reloadable) makes
 one in N requests recompute the deterministic stored results it reused, by
@@ -319,6 +344,15 @@ token counts. Bring the engine back. If its model or revision changed, results
 written under the old revision are not reused, because the revision is part
 of their key; expect a cold start for model-written results. If you changed
 prompts, change `inference.prompt_revision` too.
+
+**The model build cannot be identified.** If the engine answers questions
+but its model listing cannot be read, and the server has not seen it before,
+results that depend on the model are neither reused nor stored. Answers are
+still returned, with the note "the model build could not be identified;
+results that depend on the model were neither reused nor stored", and
+`cache: only` requests get 409 `CACHE_INCOMPLETE`. Every such question costs
+a model call until the listing is readable again; check `inference.base_url`
+and the engine's model endpoint.
 
 The embedding service failing is milder: requests continue with exact keys
 only and report `"degraded": ["embedding"]`.

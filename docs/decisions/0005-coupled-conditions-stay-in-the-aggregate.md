@@ -58,7 +58,7 @@ flowchart LR
   `INCOMPLETE_DISCOUNT` ([0006](0006-clarify-instead-of-guess.md)).
 - The response reports the discounted total, the total before the discount,
   whether the discount applied, and the items at their independent amounts.
-  The discount is not redistributed over the items.
+  The discount is not spread over the items.
 
 The same reasoning covers every other combination: a difference, a ranking or
 a comparison is a statement about several results and is produced for the

@@ -87,7 +87,9 @@ config:
     enabled: false
     port: 7411
     # Other keys: bind, event_loop ("auto" or "off"; keep the quotes, a bare
-    # off is read as a boolean), io_threads.
+    # off is read as a boolean), io_threads, tls (serve the listener over
+    # TLS with the server certificate; needs server.tls_cert_file and
+    # server.tls_key_file).
 
   # Keys: required, policy_epoch. The *_file keys are set by the chart.
   auth: {}
@@ -114,9 +116,13 @@ config:
   catalog: {}
 
   # Keys: max_concurrent, queue_limit, tenant_concurrent, tenant_rate_per_s,
-  # tenant_burst, max_query_bytes, conversation_ttl_s, preview_ttl_s,
-  # leaf_retries, wait_for_leader_ms, plan_memo_entries,
-  # trace_buffer_size, slowlog_buffer_size.
+  # tenant_burst, enforcement (auto|server|cluster), max_query_bytes,
+  # conversation_ttl_s, preview_ttl_s, leaf_retries, wait_for_leader_ms,
+  # plan_memo_entries, trace_buffer_size, slowlog_buffer_size.
+  #
+  # enforcement says where tenant limits are counted: "server" (each pod on
+  # its own), "cluster" (in the store, shared by every pod that uses it) or
+  # "auto" (cluster with remote storage, server otherwise).
   limits: {}
 
   resources:
@@ -379,6 +385,7 @@ service:
   # -- Port of the API (HTTP).
   port: 7410
   # -- Port of the RESP2 listener; only present when config.resp.enabled.
+  # It carries TLS when config.resp.tls is on.
   respPort: 7411
   annotations: {}
   labels: {}
