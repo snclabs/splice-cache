@@ -1,0 +1,19 @@
+# Demo mode: one pod, in-process storage, no authentication, nothing
+# persisted. For trying SpliceCache out; not for real traffic.
+#
+#   helm install splicecache deploy/helm/splicecache \
+#     --namespace splicecache --create-namespace \
+#     -f deploy/helm/splicecache/examples/values-demo.yaml
+
+config:
+  mode: demo
+
+replicaCount: 1
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 256Mi

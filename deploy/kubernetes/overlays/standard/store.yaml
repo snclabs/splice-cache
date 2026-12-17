@@ -1,0 +1,143 @@
+# One store server for evaluation: no replication and no failover. For
+# production, point the Secret "splicecache-store" at a store server you
+# operate and remove this file from kustomization.yaml.
+#
+# The store server is a key-value server that speaks RESP2 and supports
+# server-side scripts, sorted sets and an append-only file. These manifests
+# name no image for it: set one under "images" in kustomization.yaml. The
+# image is started with the path of the configuration file as its only
+# argument.
+apiVersion: v1
+kind: Service
+metadata:
+  name: splicecache-store
+  labels:
+    app.kubernetes.io/name: splicecache-store
+    app.kubernetes.io/instance: splicecache
+    app.kubernetes.io/component: store
+spec:
+  type: ClusterIP
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: splicecache-store
+    app.kubernetes.io/instance: splicecache
+  ports:
+    - name: store
+      port: 6379
+      targetPort: store
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: splicecache-store
+  labels:
+    app.kubernetes.io/name: splicecache-store
+    app.kubernetes.io/instance: splicecache
+    app.kubernetes.io/component: store
+spec:
+  replicas: 1
+  serviceName: splicecache-store
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: splicecache-store
+      app.kubernetes.io/instance: splicecache
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: splicecache-store
+        app.kubernetes.io/instance: splicecache
+        app.kubernetes.io/component: store
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      # Adjust the ids if your image needs others.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: store
+          # Placeholder name; the real image is set in kustomization.yaml.
+          image: store-image
+          imagePullPolicy: IfNotPresent
+          # The image's own entrypoint is used. It receives the path of the
+          # configuration file as its only argument.
+          args:
+            - /etc/store/store.conf
+          ports:
+            - name: store
+              containerPort: 6379
+              protocol: TCP
+          startupProbe:
+            tcpSocket:
+              port: store
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
+          livenessProbe:
+            tcpSocket:
+              port: store
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          readinessProbe:
+            tcpSocket:
+              port: store
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 1Gi
+            limits:
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: config
+              mountPath: /etc/store
+              readOnly: true
+            - name: auth
+              mountPath: /run/secrets/store
+              readOnly: true
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: splicecache-store-config
+        - name: auth
+          secret:
+            secretName: splicecache-store
+            # 0440: readable by the owner and by the pod's fsGroup only.
+            defaultMode: 288
+            items:
+              - key: store_auth.conf
+                path: auth.conf
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app.kubernetes.io/name: splicecache-store
+          app.kubernetes.io/instance: splicecache
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 8Gi

@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: splicecache
+  labels:
+    app.kubernetes.io/name: splicecache
+    # The pods in these manifests meet the "restricted" Pod Security Standard.
+    pod-security.kubernetes.io/enforce: restricted

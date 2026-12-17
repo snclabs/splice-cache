@@ -1,0 +1,67 @@
+{{- $fullname := include "splicecache.fullname" . -}}
+{{- $diag := include "splicecache.diagnostics.fullname" . -}}
+{{- $backend := include "splicecache.storageBackend" . -}}
+SpliceCache {{ include "splicecache.imageVersion" . }} was installed as release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
+
+  Mode:     {{ .Values.config.mode }}
+  Storage:  {{ $backend }}{{ if .Values.store.enabled }} (bundled single instance, {{ include "splicecache.store.fullname" . }}:6379){{ else if include "splicecache.externalStore.configured" . }} (external, URL from Secret {{ include "splicecache.storeUrl.secretName" . }}){{ end }}
+  API:      Service {{ $fullname }}, port {{ .Values.service.port }}
+  Diagnostics (/livez, /readyz, /metrics, /admin/v1): Service {{ $diag }}, port {{ .Values.diagnosticsService.port }}, cluster-internal only
+
+{{- if eq .Values.config.mode "demo" }}
+
+NOTE: demo mode keeps results in the memory of the pod, does not persist
+anything and does not require authentication. Use it to try SpliceCache out,
+not to serve real traffic. See the chart README for standard and full mode.
+{{- end }}
+{{- if and (eq $backend "memory") (ne .Values.config.mode "demo") }}
+
+NOTE: storage.backend is "memory". Cached results are lost when the pod
+restarts, and the release cannot run more than one replica.
+{{- end }}
+{{- if .Values.store.enabled }}
+
+NOTE: the bundled store server is a single instance without replication. It
+is meant for evaluation.{{ if .Values.store.persistence.enabled }} Its volume claim is kept when the release is uninstalled.{{ end }}
+{{- end }}
+{{- if and .Values.serviceMonitor.enabled (not (include "splicecache.monitoring.render" (dict "root" $ "section" .Values.serviceMonitor))) }}
+
+NOTE: serviceMonitor.enabled is true, but this cluster does not report the
+monitoring.coreos.com/v1 API, so no ServiceMonitor was created. Install the
+Prometheus Operator CRDs, or set serviceMonitor.force=true.
+{{- end }}
+{{- if and .Values.prometheusRule.enabled (not (include "splicecache.monitoring.render" (dict "root" $ "section" .Values.prometheusRule))) }}
+
+NOTE: prometheusRule.enabled is true, but this cluster does not report the
+monitoring.coreos.com/v1 API, so no PrometheusRule was created. Install the
+Prometheus Operator CRDs, or set prometheusRule.force=true.
+{{- end }}
+
+Wait for the rollout:
+
+  kubectl --namespace {{ .Release.Namespace }} rollout status deployment/{{ $fullname }}
+
+Check readiness from inside the cluster:
+
+  helm test {{ .Release.Name }} --namespace {{ .Release.Namespace }}
+
+Reach the API from your machine:
+
+  kubectl --namespace {{ .Release.Namespace }} port-forward service/{{ $fullname }} 7410:{{ .Values.service.port }}
+{{- if eq .Values.config.mode "demo" }}
+  curl http://127.0.0.1:7410/v1/ping
+{{- else }}
+  curl -H "Authorization: Bearer <token>" http://127.0.0.1:7410/v1/ping
+{{- end }}
+
+Run the command-line client inside a pod:
+
+  kubectl --namespace {{ .Release.Namespace }} exec deploy/{{ $fullname }} -- splicecache-cli health{{ if (.Values.config.server | default dict).admin_tls }} --admin-tls{{ end }}
+{{- if or (include "splicecache.secrets.key.adminToken" .) (eq .Values.config.mode "demo") }}
+  kubectl --namespace {{ .Release.Namespace }} exec deploy/{{ $fullname }} -- splicecache-cli doctor --strict{{ if (.Values.config.server | default dict).admin_tls }} --admin-tls{{ end }}
+{{- else }}
+
+Commands other than "health" need a token. Set secrets.keys.adminToken to the
+key of a plain admin token in the Secret to make it available to the client
+inside the pod.
+{{- end }}

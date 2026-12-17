@@ -1,0 +1,59 @@
+# Availability layout on top of the standard overlay: several server replicas
+# spread over nodes and zones, an autoscaler, a disruption budget and network
+# policies.
+#
+# The store server inherited from the standard overlay is still a single
+# instance. For a deployment that must survive the loss of the store server,
+# point the Secret "splicecache-store" at a highly available one and delete
+# the bundled one by uncommenting the patches marked below.
+#
+# Requirements: the metrics API (for the autoscaler) and a network plugin
+# that enforces NetworkPolicy.
+#
+#   kubectl kustomize deploy/kubernetes/overlays/ha     # render only
+#   kubectl apply -k deploy/kubernetes/overlays/ha      # create
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: splicecache
+
+resources:
+  - ../standard
+  - pdb.yaml
+  - hpa.yaml
+  - networkpolicy.yaml
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: splicecache
+      app.kubernetes.io/managed-by: kustomize
+    includeSelectors: false
+
+patches:
+  - path: patch-deployment.yaml
+  # The autoscaler owns the replica count. Leaving "replicas" in the
+  # Deployment would reset it on every apply.
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: splicecache
+    patch: |-
+      - op: remove
+        path: /spec/replicas
+  # External store server: uncomment to drop the bundled one, and remove the
+  # NetworkPolicy "splicecache-store" from networkpolicy.yaml.
+  # - target: {kind: StatefulSet, name: splicecache-store}
+  #   patch: |-
+  #     $patch: delete
+  #     apiVersion: apps/v1
+  #     kind: StatefulSet
+  #     metadata:
+  #       name: splicecache-store
+  # - target: {kind: Service, name: splicecache-store}
+  #   patch: |-
+  #     $patch: delete
+  #     apiVersion: v1
+  #     kind: Service
+  #     metadata:
+  #       name: splicecache-store

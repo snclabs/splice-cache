@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd job for SpliceCache, as a per-user agent.
+
+  This file is a template. launchd does not expand "~" or variables, so
+  deploy/launchd/install.sh fills in the placeholders (the names below, each
+  written between two "@" signs) and writes the result to
+  ~/Library/LaunchAgents/com.snclabs.splicecache.plist.
+
+    SERVER    absolute path of splicecache-server
+    OPTION    the server option that selects what to run: "mode" or "config",
+              with its two leading hyphens
+    VALUE     "demo", or the absolute path of the configuration file
+    WORK_DIR  working directory
+    LOG_DIR   directory for the two log files
+
+  README.md in this directory describes the system-wide daemon variant.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.snclabs.splicecache</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>@SERVER@</string>
+        <string>@OPTION@</string>
+        <string>@VALUE@</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>@WORK_DIR@</string>
+
+    <!-- Start when the agent is loaded, that is at login. -->
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- Restart only after a failure: a crash or a non-zero exit status. A
+         server stopped with "splicecache-cli shutdown" exits with status 0
+         and stays stopped until the agent is started again. -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <!-- Wait at least this many seconds between two starts. A server that
+         cannot start (invalid configuration, port in use) is retried at this
+         pace until the cause is fixed or the agent is unloaded. -->
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <!-- On stop, launchd sends SIGTERM and waits this many seconds before
+         SIGKILL. Keep it above server.graceful_shutdown_s (default 30). -->
+    <key>ExitTimeOut</key>
+    <integer>45</integer>
+
+    <!-- The server logs to standard error. launchd does not rotate these
+         files. -->
+    <key>StandardOutPath</key>
+    <string>@LOG_DIR@/splicecache.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>@LOG_DIR@/splicecache.err.log</string>
+
+    <!-- Open files; each client connection uses one. Raise it together
+         with resources.max_connections (default 10000) if more connections
+         than this are expected. -->
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>8192</integer>
+    </dict>
+</dict>
+</plist>

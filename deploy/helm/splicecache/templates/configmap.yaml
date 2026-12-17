@@ -1,0 +1,13 @@
+{{- include "splicecache.validate" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "splicecache.fullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "splicecache.labels" . | nindent 4 }}
+data:
+  # Rendered from the "config" values. It holds file paths of secrets, never
+  # their content.
+  splicecache.yaml: |
+    {{- include "splicecache.config" . | nindent 4 }}

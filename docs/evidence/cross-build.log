@@ -1,0 +1,6 @@
+build linux/amd64 ok
+build linux/arm64 ok
+build darwin/amd64 ok
+build darwin/arm64 ok
+build windows/amd64 ok
+build windows/arm64 ok

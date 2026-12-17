@@ -1,0 +1,126 @@
+# systemd unit for SpliceCache.
+#
+# Install with deploy/systemd/install.sh, or copy this file to
+# /etc/systemd/system/splicecache.service. Change settings with a drop-in
+# ("systemctl edit splicecache") instead of editing this file, so an upgrade
+# can replace it.
+
+[Unit]
+Description=SpliceCache server
+Documentation=https://github.com/snclabs/splice-cache
+Wants=network-online.target
+After=network-online.target
+# Give up after 5 failed starts within 2 minutes instead of looping forever.
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+# The server stays in the foreground and logs to standard error, which the
+# journal collects: journalctl -u splicecache
+Type=exec
+User=splicecache
+Group=splicecache
+ExecStart=/usr/local/bin/splicecache-server --config /etc/splicecache/splicecache.yaml
+# Optional SPLICECACHE_* overrides, one NAME=value per line. They take
+# precedence over the configuration file.
+EnvironmentFile=-/etc/splicecache/splicecache.env
+WorkingDirectory=/var/lib/splicecache
+
+# Stop: systemd sends SIGTERM to the server, which stops accepting work and
+# lets requests in progress finish within server.graceful_shutdown_s
+# (default 30). After TimeoutStopSec the remaining processes are killed, so
+# keep TimeoutStopSec above the configured grace period.
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=45
+
+# Restart after a crash or a non-zero exit, but not after exit status 2:
+# that is what the server returns for an invalid configuration or a port that
+# is already in use, and starting it again would not help.
+Restart=on-failure
+RestartSec=2
+RestartPreventExitStatus=2
+
+# Directories created and owned by the service user:
+#   /var/lib/splicecache   state (working directory)
+#   /var/log/splicecache   for observability.audit_file, when it is set
+#   /run/splicecache       runtime files, removed on stop
+StateDirectory=splicecache
+StateDirectoryMode=0750
+LogsDirectory=splicecache
+LogsDirectoryMode=0750
+RuntimeDirectory=splicecache
+RuntimeDirectoryMode=0750
+UMask=0077
+
+# --- Resource limits: adjust to the host -------------------------------------
+#
+# These are starting values, not recommendations for every workload. Override
+# them in a drop-in:
+#
+#   systemctl edit splicecache
+#     [Service]
+#     MemoryMax=8G
+#     MemoryHigh=6G
+#     CPUQuota=400%
+#
+# MemoryMax    hard limit; the kernel kills the service above it
+# MemoryHigh   the kernel reclaims and throttles above it; keep it below MemoryMax
+# CPUQuota     100% is one CPU
+# TasksMax     threads and processes
+# LimitNOFILE  open files; each client connection uses one
+#              (resources.max_connections defaults to 10000)
+#
+# resources.max_memory: auto (the default) makes the server read its limit
+# from /sys/fs/cgroup/memory.max and keep its own memory below 90% of it. A
+# host service only finds its own limit at that path when it has a private
+# cgroup namespace; "ProtectControlGroups=strict" below provides one on
+# systemd 257 and newer. On older systemd, set resources.max_memory to an
+# explicit size instead. Either way, the "resources" line the server logs at
+# startup shows what it applied: memory_limit_source=container means the
+# cgroup limit was found.
+MemoryMax=2G
+MemoryHigh=1536M
+CPUQuota=200%
+TasksMax=4096
+LimitNOFILE=65536
+
+# --- Hardening ------------------------------------------------------------------
+#
+# The server needs: read access to /etc/splicecache, outbound and inbound
+# TCP, and the directories listed above. Nothing else is granted. Ports
+# below 1024 are not available with these settings; use the default ports
+# and put a proxy in front.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/etc/splicecache
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+# The second line needs systemd 257 or newer. Older versions log a warning
+# for it and keep the first line.
+ProtectControlGroups=yes
+ProtectControlGroups=strict
+# AF_UNIX is kept for local sockets and name service lookups; remove it if
+# neither is used.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

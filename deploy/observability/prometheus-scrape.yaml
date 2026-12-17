@@ -1,0 +1,58 @@
+# Example scrape configuration for SpliceCache.
+#
+# Merge the entries under "scrape_configs" into your prometheus.yml. Use one
+# of the two jobs, not both: they have the same job name on purpose, so that
+# the dashboard and prometheus-alerts.yaml work with either.
+#
+# SpliceCache serves metrics on its diagnostics port (7412) at /metrics,
+# without a token. Keep that port cluster-internal. The port speaks plain
+# HTTP unless server.admin_tls is on; in that case set "scheme: https" and a
+# "tls_config" in the job you use.
+scrape_configs:
+  # Option 1: inside Kubernetes, discovering the pods behind the diagnostics
+  # Service. Prometheus needs permission to list and watch endpoints, services
+  # and pods in the namespace.
+  - job_name: splicecache
+    metrics_path: /metrics
+    scheme: http
+    scrape_interval: 30s
+    scrape_timeout: 10s
+    kubernetes_sd_configs:
+      - role: endpoints
+        namespaces:
+          names:
+            - splicecache
+    relabel_configs:
+      # Keep only the diagnostics Service. With the Helm chart its name is
+      # "<release>-diagnostics" or "<release>-splicecache-diagnostics"; with
+      # the Kustomize manifests it is "splicecache-diagnostics".
+      - source_labels: [__meta_kubernetes_service_label_app_kubernetes_io_component]
+        action: keep
+        regex: diagnostics
+      - source_labels: [__meta_kubernetes_service_label_app_kubernetes_io_part_of]
+        action: keep
+        regex: splicecache
+      - source_labels: [__meta_kubernetes_endpoint_port_name]
+        action: keep
+        regex: diagnostics
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_service_label_app_kubernetes_io_instance]
+        target_label: release
+
+  # Option 2: fixed addresses, for a server outside Kubernetes or reached
+  # through a port-forward. Remove option 1 when you use this one.
+  # - job_name: splicecache
+  #   metrics_path: /metrics
+  #   scheme: http
+  #   scrape_interval: 30s
+  #   scrape_timeout: 10s
+  #   static_configs:
+  #     - targets:
+  #         - 127.0.0.1:7412
+
+# To load the alerts:
+# rule_files:
+#   - prometheus-alerts.yaml

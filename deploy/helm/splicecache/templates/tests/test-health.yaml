@@ -1,0 +1,69 @@
+{{- if .Values.tests.enabled }}
+{{- $server := .Values.config.server | default dict -}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "splicecache.fullname" . }}-test-health
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "splicecache.test.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.podSecurityContext }}
+  securityContext:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  containers:
+    - name: health
+      image: {{ include "splicecache.image" . | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      # Exits 0 when /readyz of the diagnostics listener reports ready.
+      command:
+        - /usr/local/bin/splicecache-cli
+      args:
+        - health
+        {{- if $server.admin_tls }}
+        # The certificate must be valid for the name of the diagnostics
+        # Service and issued by a certificate authority the image trusts.
+        - --admin-tls
+        {{- end }}
+        - --timeout
+        - 10s
+      env:
+        - name: SPLICECACHE_ADMIN_ADDR
+          value: "{{ include "splicecache.diagnostics.fullname" . }}:{{ .Values.diagnosticsService.port }}"
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          memory: 64Mi
+      {{- with .Values.securityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: tmp
+      emptyDir:
+        sizeLimit: 8Mi
+  {{- with .Values.nodeSelector }}
+  nodeSelector:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.tolerations }}
+  tolerations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}

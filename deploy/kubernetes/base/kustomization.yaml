@@ -1,0 +1,35 @@
+# Base: one SpliceCache server in demo mode (in-process storage, no
+# authentication, nothing persisted). The overlays build on it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: splicecache
+
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - deployment.yaml
+  - service.yaml
+  - service-diagnostics.yaml
+
+# The server version lives here and nowhere else in these manifests: the
+# image tag and the version label. Keep both equal to the VERSION file of the
+# repository.
+images:
+  - name: ghcr.io/snclabs/splice-cache
+    newTag: "0.1.0"
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: splicecache
+      app.kubernetes.io/managed-by: kustomize
+      app.kubernetes.io/version: "0.1.0"
+    includeSelectors: false
+    includeTemplates: true
+
+# The generated name carries a hash of the content, so a configuration change
+# starts a rolling update.
+configMapGenerator:
+  - name: splicecache-config
+    files:
+      - splicecache.yaml

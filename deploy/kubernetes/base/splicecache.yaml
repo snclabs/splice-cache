@@ -1,0 +1,30 @@
+# SpliceCache server configuration, demo mode.
+#
+# Demo mode keeps results in the memory of the pod, persists nothing and does
+# not require authentication. It is for trying SpliceCache out.
+#
+# Keys that are left out keep the server's built-in default. Unknown keys are
+# rejected at start.
+version: 1
+mode: demo
+
+server:
+  # Listen on every address of the pod. The diagnostics listener follows.
+  bind: 0.0.0.0
+  port: 7410
+  admin_port: 7412
+  graceful_shutdown_s: 30
+  # A writable emptyDir; see the "runtime" volume of the Deployment.
+  runtime_dir: /run/splicecache
+
+resources:
+  # "auto": 90% of the container memory limit becomes the process memory
+  # limit, and half of that the budget of the in-process store.
+  max_memory: auto
+  cache_memory: auto
+  # 0: the Go runtime chooses the number of scheduler threads and follows
+  # the container CPU limit.
+  cpu_threads: 0
+
+observability:
+  log_format: json

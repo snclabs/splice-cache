@@ -1,0 +1,19 @@
+# The API (HTTP). Expose this Service, never the diagnostics one.
+apiVersion: v1
+kind: Service
+metadata:
+  name: splicecache
+  labels:
+    app.kubernetes.io/name: splicecache
+    app.kubernetes.io/instance: splicecache
+    app.kubernetes.io/component: server
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: splicecache
+    app.kubernetes.io/instance: splicecache
+  ports:
+    - name: http
+      port: 7410
+      targetPort: http
+      protocol: TCP

@@ -1,0 +1,216 @@
+{{- /*
+One store server for evaluation: no replication and no failover. For
+production use a store server you operate (externalStore.existingSecret).
+
+The store server is an external key-value server that speaks RESP2 and
+supports server-side scripts, sorted sets and an append-only file. The chart
+has no default image for it: store.image.repository and store.image.tag are
+required. The image is started with the path of the configuration file as its
+only argument.
+
+Persistence settings follow what SpliceCache expects from its store: the
+append-only file is on and nothing is evicted behind the server's back.
+*/ -}}
+{{- if .Values.store.enabled }}
+{{- include "splicecache.validate" . -}}
+{{- $name := include "splicecache.store.fullname" . -}}
+{{- if not .Values.store.auth.existingSecret }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "splicecache.store.labels" . | nindent 4 }}
+type: Opaque
+stringData:
+  # The password, for reference.
+  {{ .Values.store.auth.passwordKey }}: {{ .Values.store.auth.password | toString | quote }}
+  # Included by store.conf.
+  {{ .Values.store.auth.authConfKey }}: {{ printf "requirepass %s\n" (.Values.store.auth.password | toString) | quote }}
+  # Read by SpliceCache (storage.url_file).
+  {{ .Values.store.auth.urlKey }}: {{ printf "resp://:%s@%s:6379/%d" (.Values.store.auth.password | toString) $name (.Values.store.database | int) | quote }}
+---
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "splicecache.store.labels" . | nindent 4 }}
+data:
+  # The password is not part of this file. It is in a file mounted from the
+  # Secret and included below.
+  store.conf: |
+    port 6379
+    dir /data
+    appendonly yes
+    appendfsync everysec
+    maxmemory-policy noeviction
+    {{- with .Values.store.maxmemory }}
+    maxmemory {{ . }}
+    {{- end }}
+    {{- with .Values.store.extraConfig }}
+    {{- . | trim | nindent 4 }}
+    {{- end }}
+    include /run/secrets/store/auth.conf
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "splicecache.store.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  selector:
+    {{- include "splicecache.store.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: store
+      port: 6379
+      targetPort: store
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "splicecache.store.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  serviceName: {{ $name }}
+  selector:
+    matchLabels:
+      {{- include "splicecache.store.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ printf "%s|%s" .Values.store.maxmemory .Values.store.extraConfig | sha256sum }}
+        {{- if not .Values.store.auth.existingSecret }}
+        checksum/secret: {{ .Values.store.auth.password | toString | sha256sum }}
+        {{- end }}
+        {{- with .Values.store.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "splicecache.store.podLabels" . | nindent 8 }}
+        {{- with .Values.store.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.store.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.store.terminationGracePeriodSeconds }}
+      {{- with .Values.store.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: store
+          image: "{{ .Values.store.image.repository }}:{{ .Values.store.image.tag }}"
+          imagePullPolicy: {{ .Values.store.image.pullPolicy }}
+          # The image's own entrypoint is used. It receives the path of the
+          # configuration file as its only argument.
+          args:
+            - /etc/store/store.conf
+          ports:
+            - name: store
+              containerPort: 6379
+              protocol: TCP
+          startupProbe:
+            tcpSocket:
+              port: store
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
+          livenessProbe:
+            tcpSocket:
+              port: store
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          readinessProbe:
+            tcpSocket:
+              port: store
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          {{- with .Values.store.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.store.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/store
+              readOnly: true
+            - name: auth
+              mountPath: /run/secrets/store
+              readOnly: true
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $name }}
+        - name: auth
+          secret:
+            secretName: {{ include "splicecache.store.authSecretName" . }}
+            # 0440: readable by the owner and by the pod's fsGroup only.
+            defaultMode: 288
+            items:
+              - key: {{ .Values.store.auth.authConfKey }}
+                path: auth.conf
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        {{- if not .Values.store.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+      {{- with .Values.store.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.store.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.store.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if .Values.store.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "splicecache.store.selectorLabels" . | nindent 10 }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.store.persistence.accessModes | nindent 10 }}
+        {{- with .Values.store.persistence.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.store.persistence.size | quote }}
+  {{- end }}
+{{- end }}

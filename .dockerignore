@@ -1,0 +1,47 @@
+# Keep the build context to the Go sources. Everything listed here is either
+# not needed to compile the two binaries or must never reach an image layer.
+
+# Version control and CI
+.git
+.gitignore
+.gitattributes
+.github
+
+# Build output
+dist
+*.exe
+*.test
+*.out
+
+# Packaging, deployment and documentation
+Dockerfile
+.dockerignore
+Makefile
+scripts
+deploy
+docs
+*.md
+LICENSE
+NOTICE
+bench/results
+ci-deploy
+gpu-deploy
+
+# Secrets and local runtime files
+**/secrets
+**/*.pem
+**/*.key
+**/.env
+**/.env.*
+**/local-*.json
+**/*.pid
+**/*.log
+
+# Editors and operating systems
+.idea
+.vscode
+.claude
+*.swp
+*~
+.DS_Store
+Thumbs.db

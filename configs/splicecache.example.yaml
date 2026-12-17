@@ -1,0 +1,174 @@
+# SpliceCache reference configuration for standard mode (schema version 1).
+#
+# Every configuration key is listed here with its built-in default, unless a
+# comment says the value is an example. Keys you leave out keep their default,
+# so a real file is usually much shorter: `splicecache-server init --profile
+# standard --dir DIR` writes a working one together with freshly generated
+# secrets. docs/operations/configuration.md describes every key.
+#
+# Validate a file before starting a server with it:
+#
+#   splicecache-server check --config configs/splicecache.example.yaml --profile local
+#
+# For this file the check reports "PASS configuration": the keys, types and
+# values are valid. It also reports FAIL for the secret files
+# (auth.credentials_file, auth.scope_secret_file, storage.url_file,
+# "credentials format") and for the catalog (catalog.file, "catalog contents"),
+# and exits with status 6, because the paths below are examples and those
+# files do not exist on your machine. That is expected for this file; in a
+# real deployment every finding must pass.
+#
+# Precedence: command-line options, then SPLICECACHE_* environment variables
+# (SPLICECACHE_MODE, SPLICECACHE_VERSION, and nested keys written with a double
+# underscore such as SPLICECACHE_SERVER__PORT), then this file, then the
+# built-in defaults. An unknown key stops the server before it starts.
+#
+# Secrets are never written in this file. Each *_file key names a file that
+# holds one secret and that only the server's account can read.
+#
+# "reloadable" marks the keys that `splicecache-cli config reload` applies
+# without a restart. Every other change needs a restart.
+
+version: 1                    # configuration schema; must be 1 for this release
+mode: standard                # demo, standard or full
+
+server:
+  bind: 127.0.0.1             # address of the API listener
+  port: 7410                  # HTTP API
+  admin_bind: ""              # address of the diagnostics listener; empty means the same as bind
+  admin_port: 7412            # /livez, /readyz, /metrics and /admin/v1/*: keep it off public networks
+  max_request_bytes: 262144   # largest request body, and largest RESP command
+  request_timeout_ms: 60000   # time limit of one request; a request may ask for less (deadline_ms). reloadable
+  graceful_shutdown_s: 30     # how long requests in progress may finish after a stop signal
+  startup_wait_s: 120         # startup window: dependencies are re-checked every few seconds until it
+                              # passes, afterwards every 30 s with a warning in the log
+  # tls_cert_file: /etc/splicecache/tls.crt   # serve the API over TLS (1.2 or later). Set both or neither.
+  # tls_key_file: /etc/splicecache/tls.key
+  admin_tls: false            # true: serve the diagnostics listener with the same certificate (needs the
+                              # two keys above). For the RESP listener see resp.tls.
+  runtime_dir: ""             # demo mode only: where the credential for the local CLI is written;
+                              # empty means the user's configuration directory
+
+resp:
+  enabled: false              # RESP2 listener: AUTH, PING, QUIT, SPLICE.ASK, SPLICE.STATS, SPLICE.EXPLAIN
+  bind: ""                    # empty means the same as server.bind
+  port: 7411
+  event_loop: auto            # auto: readiness-driven I/O threads on Linux; off: one goroutine per connection
+  io_threads: 0               # I/O threads of the event loop; 0 chooses from the CPU count
+  tls: false                  # true: serve the RESP2 listener over TLS with the server certificate
+                              # (needs server.tls_cert_file and tls_key_file; served with goroutines)
+
+auth:
+  required: true              # may be false only in demo mode
+  credentials_file: /etc/splicecache/secrets/splicecache_auth     # example path. One line per credential,
+                                                                  # holding a digest, never a token.
+                                                                  # Re-read within seconds of a change.
+  scope_secret_file: /etc/splicecache/secrets/splicecache_scope   # example path. At least 32 characters.
+  policy_epoch: 1             # raise it to cut every scope off from everything stored before
+                              # (mandatory after restoring a backup of the store)
+
+storage:
+  backend: remote             # remote: the store server, persistent and shared; or memory (in-process,
+                              # lost on exit; every process has its own)
+  url_file: /etc/splicecache/secrets/store_url    # example path. File holding resp://[:password@]host:port/db
+                                                  # (resps:// for TLS). For a store cluster: any one node,
+                                                  # database 0
+  # url: resp://127.0.0.1:6379/0                  # alternative to url_file, for a store server without a password
+  prefix: "sc:v1"             # prefix of every key in the store; must start with "sc:"
+  timeout_ms: 250             # time limit of one store operation
+  pool_size: 32               # connections to the store server kept open
+  default_ttl_s: 3600         # lifetime of a stored result; a request may ask for less (ttl_s). reloadable
+  max_entry_bytes: 1048576    # a larger result is returned but not stored. reloadable
+  max_namespace_bytes: 536870912   # byte budget of one namespace. reloadable
+  lease_ttl_ms: 15000         # how long one server owns a computation before another may take it over;
+                              # the owner renews it every third of this time while it computes
+  read_consistency: strict    # strict: confirm source revisions with the store on every request;
+                              # bounded: trust a view at most bounded_staleness_ms old
+  bounded_staleness_ms: 100   # only used with read_consistency: bounded
+  local_tier_bytes: 268435456 # in-process copies of entries already read from the store
+  response_cache: true        # keep the assembled answer of a fully reused request for identical
+                              # requests; it is used only while its entries are still valid. reloadable
+
+planner:
+  max_depth: 4                # deepest allowed plan. reloadable
+  max_nodes: 32               # most nodes in one plan. reloadable
+  max_parallel: 4             # results of one request computed at the same time. reloadable
+  max_replans: 1              # retries when a source changes during a request (0 to 5). reloadable
+
+semantic:
+  enabled: true               # look for stored results by resemblance when the exact key misses
+  embedder: builtin           # example value. builtin is lexical (re-worded text, not synonyms);
+                              # the default outside demo mode is http, which calls an embedding service
+  # embeddings_url: http://127.0.0.1:8080/v1/embeddings   # required with embedder: http
+  embedding_model: splicecache-embed   # model name sent to the embedding service
+  # api_key_file: /etc/splicecache/secrets/embedding_api_key
+  top_k: 8                    # candidates examined per missed result. reloadable
+  min_similarity: 0.82        # lowest similarity a candidate may have; in (0, 1]. reloadable
+  # policy_file: /etc/splicecache/semantic-policy.yaml     # frozen min_similarity, top_k and
+                                                           # require_condition_check (overriding the three keys
+                                                           # here) and declared synonyms, for example
+                                                           # synonyms: [[연결, 접속], [길어진, 늘어난, 증가한]]
+  require_condition_check: true   # a candidate is reused only if every answer-changing condition matches
+  timeout_ms: 3000            # time limit of one call to the embedding service
+
+inference:
+  engine: none                # none, vllm or openai: a model engine speaking the chat-completions format.
+                              # Only vllm accepts the isolation boundary that prefix reuse needs.
+  # base_url: http://127.0.0.1:8000/v1    # required with an engine
+  # model: splicecache-instruct           # required with an engine
+  # api_key_file: /etc/splicecache/secrets/engine_api_key
+  # metrics_url: http://127.0.0.1:8000/metrics   # engine counters, used when replies carry no reused-token figures
+  prefix_cache: "off"         # off, optional or required (full mode needs required)
+  isolate_by_scope: true      # send a per-scope salt so prompt prefixes are never reused across scopes
+  timeout_ms: 60000           # time limit of one call to the engine
+  max_tokens: 512             # longest generated answer
+  prompt_revision: p1         # change it whenever prompts change, so earlier model results are not reused
+
+catalog:
+  file: /etc/splicecache/catalog.yaml   # example path. Regions, services, prices and documents;
+                                        # without it the built-in demonstration catalog is used
+
+limits:
+  max_concurrent: 256         # computations running at once on this server
+  queue_limit: 1024           # computations allowed to wait; beyond this callers get 429 SERVER_BUSY. reloadable
+  tenant_concurrent: 64       # computations one tenant may run at once; beyond this 429 TENANT_BUSY. reloadable
+  tenant_rate_per_s: 0        # requests per second per namespace; 0 disables rate limiting. reloadable
+  tenant_burst: 0             # burst allowance of the rate limit; values below the rate count as the rate. reloadable
+  enforcement: auto           # where the three tenant limits are counted. server: each server on its own;
+                              # cluster: in the store, shared by every server using it; auto: cluster with
+                              # backend remote, server with backend memory. reloadable
+  max_query_bytes: 8192       # longest question; longer ones get 413 QUERY_TOO_LARGE. reloadable
+  conversation_ttl_s: 1800    # how long the conditions of a conversation are remembered
+  preview_ttl_s: 120          # how long an invalidation preview may be applied
+  leaf_retries: 1             # retries of one computation after a retryable failure. reloadable
+  wait_for_leader_ms: 10000   # how long to wait for a result another server is computing; after that the
+                              # request computes it itself and answers without storing it. reloadable
+  plan_memo_entries: 65536    # prepared plans remembered per namespace
+  trace_buffer_size: 8192     # request records kept in memory for "explain"
+  slowlog_buffer_size: 128    # slow requests kept for "slowlog"
+
+resources:
+  max_memory: auto            # soft memory limit of the process. auto: 90% of the tightest limit on the
+                              # process's control group or its ancestors (container or service manager), or
+                              # no cap when there is none; a size such as 2GiB; "0" removes the cap
+  cache_memory: auto          # byte budget of the in-process store (storage.backend: memory).
+                              # auto: half of max_memory
+  cpu_threads: 0              # scheduler threads; 0 uses every CPU the process is allowed
+  max_connections: 10000      # open connections of the API listener (further ones wait), and of the RESP
+                              # listener (further ones are closed at once)
+  max_entries_per_namespace: 0   # entry budget of one namespace; 0 means unlimited. reloadable
+  max_namespaces: 10000       # namespaces one server tracks; beyond this 429 NAMESPACE_LIMIT. reloadable
+  read_timeout_ms: 30000      # time limit for reading one HTTP request
+  write_timeout_ms: 120000    # time limit for writing one reply
+  idle_timeout_s: 120         # idle connections are closed after this long
+  max_header_bytes: 16384     # largest HTTP request header
+
+observability:
+  metrics: true               # serve Prometheus metrics at /metrics on the diagnostics listener
+  log_raw_queries: false      # question text stays out of request records unless this is true. reloadable
+  log_format: json            # example value. text (the default) or json
+  trace_ttl_s: 900            # how long the record behind "explain <request_id>" is kept. reloadable
+  slowlog_ms: 250             # requests at least this slow are listed by "slowlog". reloadable
+  verify_sample_rate: 0       # one in this many requests recomputes the stored results it reused (by exact
+                              # key or by resemblance) and compares them; 0 turns the check off. reloadable
+  # audit_file: /var/log/splicecache/audit.log   # append audit events here instead of the server log
