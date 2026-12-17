@@ -96,7 +96,9 @@ try {
 
     # Settings of the calling shell must not leak into the test.
     foreach ($name in @(Get-ChildItem Env: | Where-Object { $_.Name -like 'SPLICECACHE_*' } | ForEach-Object { $_.Name })) {
-        [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+        # Remove-Item deletes the variable; setting it to $null would leave an
+        # empty one behind on PowerShell 7.5 and later.
+        Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
     }
 
     # "SpliceCache smoke <Korean word for test> <random>": a path with a

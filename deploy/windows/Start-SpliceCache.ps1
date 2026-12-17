@@ -168,7 +168,14 @@ try {
         }
         $process = Start-Process @startArgs
     } finally {
-        [Environment]::SetEnvironmentVariable($memoryName, $previousMemory, 'Process')
+        # Passing $null to a .NET string parameter turns it into "", and
+        # PowerShell 7.5 and later keep an empty variable instead of deleting
+        # it. Remove the variable when there was none before.
+        if ($null -eq $previousMemory) {
+            Remove-Item -LiteralPath "Env:$memoryName" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($memoryName, $previousMemory, 'Process')
+        }
     }
     # Keep a handle so the exit code can be read if the server stops early.
     $null = $process.Handle
