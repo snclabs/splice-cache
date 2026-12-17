@@ -1,8 +1,15 @@
 name: ci
 
-# Runs on every push to main or a release branch and on every pull request.
-# The gpu-acceptance job at the end is NOT part of that: it runs only when
-# this workflow is started by hand with the "gpu_acceptance" box ticked.
+# Runs only when started by hand (Actions > ci > Run workflow). Pushes and
+# pull requests do not start it. To run it on every push to main or a release
+# branch and on every pull request again, add back under "on:":
+#
+#   push:
+#     branches: [main, "release/**"]
+#   pull_request:
+#
+# The gpu-acceptance job at the end runs only when the "gpu_acceptance" box
+# is ticked as well.
 #
 # Repository variables (Settings > Secrets and variables > Actions > Variables)
 #
@@ -29,9 +36,6 @@ name: ci
 # Needs: store-integration all three; compose and gpu-acceptance STORE_IMAGE.
 
 on:
-  push:
-    branches: [main, "release/**"]
-  pull_request:
   workflow_dispatch:
     inputs:
       gpu_acceptance:

@@ -434,18 +434,22 @@ func TestRESPIdleTimeoutAndConnectionLimit(t *testing.T) {
 	b, _ := net.Dial("tcp", h.srv.RespAddr)
 	defer a.Close()
 	defer b.Close()
-	ping := func(c net.Conn) error {
-		c.SetDeadline(time.Now().Add(time.Second))
+	ping := func(c net.Conn, wait time.Duration) error {
+		c.SetDeadline(time.Now().Add(wait))
 		c.Write(resp.AppendCommand(nil, "PING"))
 		_, err := resp.ReadValue(bufio.NewReader(c), 1024)
 		return err
 	}
-	if ping(a) != nil || ping(b) != nil {
+	if ping(a, time.Second) != nil || ping(b, time.Second) != nil {
 		t.Fatal("the first two connections were not served")
 	}
+	// The wait must stay well below the idle timeout: once a or b is closed
+	// for being idle, its slot is free and this connection is served, which
+	// is correct. A wait equal to the timeout made the check racy on slow
+	// machines.
 	c, _ := net.Dial("tcp", h.srv.RespAddr)
 	defer c.Close()
-	if ping(c) == nil {
+	if ping(c, 300*time.Millisecond) == nil {
 		t.Error("a connection beyond max_connections was served")
 	}
 	time.Sleep(2500 * time.Millisecond)
@@ -455,7 +459,7 @@ func TestRESPIdleTimeoutAndConnectionLimit(t *testing.T) {
 	}
 	d, _ := net.Dial("tcp", h.srv.RespAddr)
 	defer d.Close()
-	if ping(d) != nil {
+	if ping(d, time.Second) != nil {
 		t.Error("a slot freed by an idle close was not reusable")
 	}
 }

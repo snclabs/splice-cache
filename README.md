@@ -67,19 +67,21 @@ run on one Linux x86-64 host.
 
 | Area | Result |
 |---|---|
-| Demo mode with the real binaries: start, questions, shutdown, restart, port conflict (T01) | Verified on Linux x86-64. **Not run** on Windows and macOS: the binaries cross-compile, none was executed |
+| Demo mode with the real binaries: start, questions, shutdown, restart, port conflict (T01) | Verified on Linux x86-64, and by the smoke jobs on Linux, macOS and Windows runners (Windows PowerShell 5.1 and PowerShell 7) |
 | Same answer and same permissions over HTTP, RESP2 and the CLI (T02) | Verified |
 | Partial reuse across requests (T03); no condition leaks between questions, a clarifying question where needed (T05) | Verified |
 | Evidence per document (T04) | Verified with the built-in extractor. **Not run** with model-based extraction |
 | Candidates found by similarity, then checked (T06) | Mechanism verified with the built-in lexical embedder, which recognises re-wording, not synonyms. **Not run** with an embedding service |
 | Row-level invalidation (T07); a late result is not published (T08) | Verified |
 | Persistence across a restart of the server and the store server (T09) | Verified against a real store server. Process kill only; a host crash or power loss was not tested |
-| One computation for simultaneous requests on two servers (T10) | Verified with two server instances inside one test process. **Not run** as separate OS processes |
+| One computation for simultaneous requests on two servers (T10) | Verified with two server instances inside one test process, and with two server processes sharing one store server (`scripts/e2e-two-servers.sh`) |
 | Isolation between tenants, access groups and namespaces (T11) | Verified |
 | Model prefix reuse on a real engine (T12, T13, feature F10) | **Not run.** Implemented; exercised only against a scripted stand-in |
 | Capacity limits, index rebuild, restore from a backup (T14); cancellation, streaming, reload, shutdown (T15) | Verified |
 | Mixed-load measurement (T16) | Run and reported in full. No latency saving was observed in the demo workload |
-| Race detector; container image and Compose; Helm install and Kubernetes behaviour; PowerShell and launchd scripts; CI workflows | **Not run** on the authoring host. `helm lint`, `helm template` and `kubectl kustomize` pass |
+| Race detector | Verified on Linux (`docs/evidence/race.log`) |
+| Container image build, demo run and health check; PowerShell scripts | Verified on CI runners |
+| Compose; Helm install and Kubernetes behaviour; launchd scripts | **Not run.** `helm lint`, `helm template` and `kubectl kustomize` pass |
 
 Because prefix reuse has no real-engine evidence, this build is not a
 completed "full" release. Demo and standard modes are the verified scope.

@@ -140,9 +140,11 @@ The same applies to pull requests: state what you ran and what you did not.
 
 ### Review
 
-A maintainer reviews every pull request. CI must pass: formatting, `go vet`,
-tests on Linux, macOS and Windows, the cross-builds, the version check and the
-rendering of the deployment files. Review comments are about the change;
+A maintainer reviews every pull request. CI does not start by itself; a
+maintainer starts it by hand for the branch (Actions > ci > Run workflow),
+and it must pass: formatting, `go vet`, tests on Linux, macOS and Windows,
+the cross-builds, the version check and the rendering of the deployment
+files. Review comments are about the change;
 answer them with a commit or with a reason.
 
 ## Releases
