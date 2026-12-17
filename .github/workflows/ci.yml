@@ -201,7 +201,6 @@ jobs:
           - 6379:6379
     env:
       SPLICECACHE_TEST_STORE_URL: resp://127.0.0.1:6379/0
-      STORE_CONTAINER: ${{ job.services.store.id }}
       STORE_SERVER_PACKAGE: ${{ vars.STORE_SERVER_PACKAGE }}
       STORE_SERVER_BINARY: ${{ vars.STORE_SERVER_BINARY }}
     steps:
@@ -251,6 +250,9 @@ jobs:
             exit 1
           fi
       - name: Restart the store service container
+        # The job context is only available to steps, not to the job's env.
+        env:
+          STORE_CONTAINER: ${{ job.services.store.id }}
         run: |
           docker restart "$STORE_CONTAINER"
           python3 "$RUNNER_TEMP/store-ping.py"
