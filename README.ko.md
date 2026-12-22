@@ -7,7 +7,7 @@ SpliceCache는 질문을 재사용할 수 있는 작업으로 나누고, 공유�
 
 <p align="center"><img src="docs/images/reuse.ko.svg" alt="질문 네 개를 조각으로 나누고, 뒤의 질문이 앞에서 계산한 조각을 재사용하는 모습" width="900"></p>
 
-[English README](README.md)
+[웹사이트](https://snclabs.github.io/splice-cache/) · [English README](README.md)
 
 질문 하나에 답 하나를 저장하는 캐시는 질문의 단어 하나만 달라져도 적중하지
 못합니다. SpliceCache는 질문을 이루는 독립적인 결과를 따로 저장합니다. 나중에
