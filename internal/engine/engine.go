@@ -56,6 +56,18 @@ type Engine interface {
 	Isolates() bool
 }
 
+// Temperature is the sampling temperature of every generation. It is part of
+// the generation fingerprint: results generated under another value are not
+// reused.
+const Temperature = 0
+
+// Configured is implemented by engines that can describe the settings their
+// output depends on besides the prompt and the model build. The description
+// is hashed into the generation fingerprint.
+type Configured interface {
+	GenerationSettings() map[string]any
+}
+
 // Chat talks to an engine over the chat-completions wire format.
 type Chat struct {
 	Kind       string // "vllm" or "openai"
@@ -71,6 +83,12 @@ func (c *Chat) Name() string { return c.Kind }
 
 // Model implements Engine.
 func (c *Chat) Model() string { return c.ModelName }
+
+// GenerationSettings implements Configured.
+func (c *Chat) GenerationSettings() map[string]any {
+	return map[string]any{"wire": "chat-completions/1", "kind": c.Kind, "model": c.ModelName,
+		"temperature": int64(Temperature), "prefix_join": "\n\n"}
+}
 
 // Isolates implements Engine.
 func (c *Chat) Isolates() bool { return c.Kind == "vllm" }
@@ -146,7 +164,7 @@ func (c *Chat) Generate(ctx context.Context, r Request) (*Result, error) {
 			{"role": "system", "content": system},
 			{"role": "user", "content": r.Question},
 		},
-		"temperature": 0,
+		"temperature": Temperature,
 		"stream":      false,
 	}
 	if r.MaxTokens > 0 {

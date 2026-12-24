@@ -282,7 +282,7 @@ Things to know about synonyms in 0.1.0:
 | `isolate_by_scope` | `true` | Send a per-scope salt with every engine call so computed prefixes are never reused across scopes. | no |
 | `timeout_ms` | `60000` | Time limit of one engine call (503 `ENGINE_UNAVAILABLE`). | no |
 | `max_tokens` | `512` | Longest generated answer. | no |
-| `prompt_revision` | `p1` | Part of the key of every model-written result. Change it whenever prompts change, so earlier results are not reused. | no |
+| `prompt_revision` | `p1` | The readable label of the generation fingerprint that keys every model-written result: `<prompt_revision>+<digest>`, where the digest covers the prompts and request layouts of `doc_evidence`, `llm_answer` and `synthesize`, `max_tokens`, and the engine adapter's settings (wire format, kind, model name, temperature). A change to any of them stops reuse of earlier model results without touching the label; change the label to force it for another reason. `info` shows the fingerprint and a digest per component. | no |
 
 If the engine's model listing cannot be read and no earlier answer is known,
 the server cannot tell which model build it is talking to. Results that
@@ -299,6 +299,7 @@ Nothing in this section has been exercised against a real engine; see
 | Key | Default | Meaning | Reload |
 |---|---|---|---|
 | `file` | empty | Catalog of regions, services, prices and documents. Empty: the built-in demonstration catalog with fictional prices. Format: [examples/catalog/catalog.example.yaml](../../examples/catalog/catalog.example.yaml). | no |
+| `watch_interval_s` | `30` | How often `file` is checked for changes; `0` turns the check off. A file whose content changed is parsed and put in force without a restart: results computed from an edited row stop being found at once (keys carry the content digest of every row they read) and are deleted in namespaces where the catalog row was in force; plans memoized with the old names are dropped if names or aliases changed. A file that cannot be read or parsed leaves the catalog in force unchanged and marks the `catalog` dependency degraded. Only used when `file` is set. | no |
 
 ### `limits`
 

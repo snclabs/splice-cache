@@ -134,8 +134,9 @@ type Service struct {
 	Store   store.Store
 	local   bool
 	tier    *cache.Tier
-	Catalog *source.Catalog
-	Lex     *planner.Lexicon
+	cat     atomic.Pointer[catalogState]
+	catFile atomic.Pointer[catalogFile]
+	genFP   atomic.Pointer[genFingerprint]
 	secret  []byte
 	flights *cache.Flights
 
@@ -197,7 +198,7 @@ func New(o Options) *Service {
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
 	s := &Service{
-		Store: o.Store, Catalog: o.Catalog, Lex: planner.NewLexicon(o.Catalog), secret: o.Secret,
+		Store: o.Store, secret: o.Secret,
 		flights: cache.NewFlights(), Embedder: o.Embedder, Index: semantic.NewIndex(0), Engine: o.Engine,
 		Metrics: ops.NewMetrics(), Slow: ops.NewSlowLog(o.Config.Limits.SlowlogBufferSize),
 		Audit: o.Audit, Log: o.Log, traces: newTraceRing(o.Config.Limits.TraceBufferSize),
@@ -205,6 +206,7 @@ func New(o Options) *Service {
 		sem: make(chan struct{}, o.Config.Limits.MaxConcurrent), started: time.Now(),
 	}
 	s.cfg.Store(o.Config)
+	s.cat.Store(newCatalogState(o.Catalog, time.Time{}))
 	s.traces.owner = s
 	s.counters = map[counterKey]*atomic.Uint64{}
 	s.nodeExact = s.Metrics.Nodes.With(`action="reuse_exact"`)
@@ -360,8 +362,12 @@ type compiled struct {
 	shared    bool
 	queryHash string
 	pureAggs  bool // no aggregate of this plan is itself cacheable
-	keys      atomic.Pointer[keyMemo]
-	hit       atomic.Pointer[hitMemo]
+	// cat is the catalog the plan was read with. A memoized plan is used
+	// only while that catalog is current: a reloaded catalog may rename,
+	// add or remove what the question's words resolve to.
+	cat  *catalogState
+	keys atomic.Pointer[keyMemo]
+	hit  atomic.Pointer[hitMemo]
 }
 
 // keyMemo holds the entry keys of a plan's leaves for one set of source
@@ -369,6 +375,7 @@ type compiled struct {
 // once per revision set instead of once per request.
 type keyMemo struct {
 	revs          []int64
+	digests       []string
 	model, prompt string
 	keys          []string
 }
@@ -519,7 +526,7 @@ func (s *Service) rowsFor(ctx context.Context, sc *scopeState, ids []string, all
 	}
 	for i, id := range ids {
 		if rows[i] == nil {
-			rows[i] = s.Catalog.Rows[id]
+			rows[i] = s.Catalog().Rows[id]
 		}
 	}
 	if !s.local && cfg.Storage.ReadConsistency == "bounded" {

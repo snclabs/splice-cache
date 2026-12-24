@@ -170,6 +170,8 @@ type Metrics struct {
 	Removed        CounterVec
 	AuthFailures   CounterVec
 	Verified       CounterVec
+	SourceWrites   CounterVec
+	CatalogReloads CounterVec
 	Duration       Histogram
 	CachedTokens   atomic.Uint64
 	PromptTokens   atomic.Uint64
@@ -193,6 +195,8 @@ func NewMetrics() *Metrics {
 		Removed:        CounterVec{name: "splicecache_entries_removed_total", help: "Entries removed, by cause."},
 		AuthFailures:   CounterVec{name: "splicecache_auth_failures_total", help: "Rejected credentials, by interface."},
 		Verified:       CounterVec{name: "splicecache_reuse_verified_total", help: "Reused results recomputed as a sample and compared, by outcome."},
+		SourceWrites:   CounterVec{name: "splicecache_source_writes_total", help: "Source writes, by whether the content changed."},
+		CatalogReloads: CounterVec{name: "splicecache_catalog_reloads_total", help: "Catalog file checks that found a change, by outcome."},
 		start:          time.Now(),
 	}
 }
@@ -230,7 +234,7 @@ func (m *Metrics) Write(w io.Writer) {
 			}
 		}
 	}
-	for _, v := range []*CounterVec{&m.Requests, &m.Nodes, &m.ReuseRejected, &m.StoreErrors, &m.PublishRefused, &m.Engine, &m.Removed, &m.AuthFailures, &m.Verified} {
+	for _, v := range []*CounterVec{&m.Requests, &m.Nodes, &m.ReuseRejected, &m.StoreErrors, &m.PublishRefused, &m.Engine, &m.Removed, &m.AuthFailures, &m.Verified, &m.SourceWrites, &m.CatalogReloads} {
 		vec(v)
 	}
 	fmt.Fprintf(w, "# HELP splicecache_model_cached_tokens_total Prompt tokens the engine reported as reused.\n# TYPE splicecache_model_cached_tokens_total counter\nsplicecache_model_cached_tokens_total %d\n", m.CachedTokens.Load())

@@ -127,6 +127,8 @@ inference:
 catalog:
   file: /etc/splicecache/catalog.yaml   # example path. Regions, services, prices and documents;
                                         # without it the built-in demonstration catalog is used
+  watch_interval_s: 30                  # check the file for changes; a changed file is put in force
+                                        # without a restart (0: off)
 
 limits:
   max_concurrent: 256         # computations running at once on this server

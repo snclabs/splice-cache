@@ -114,7 +114,7 @@ func (l *Local) AppendAnswer(dst []byte, p *Principal, query []byte) (out []byte
 		return dst, false
 	}
 	c := l.plan(sc, query)
-	if c == nil {
+	if c == nil || c.cat != s.cat.Load() {
 		return dst, false
 	}
 	hm, km := c.hit.Load(), c.keys.Load()
@@ -123,7 +123,7 @@ func (l *Local) AppendAnswer(dst []byte, p *Principal, query []byte) (out []byte
 	}
 	if s.Engine != nil {
 		rev := s.modelRev.Load()
-		if rev == nil || start.Unix()-s.revAt.Load() >= 60 || *rev != km.model || cfg.Inference.PromptRevision != km.prompt {
+		if rev == nil || start.Unix()-s.revAt.Load() >= 60 || *rev != km.model || s.promptIdentity(cfg) != km.prompt {
 			return dst, false
 		}
 	}
@@ -140,7 +140,7 @@ func (l *Local) AppendAnswer(dst []byte, p *Principal, query []byte) (out []byte
 		epoch = sc.mem.Read(c.sourceIDs, rows)
 		for i, id := range c.sourceIDs {
 			if rows[i] == nil {
-				rows[i] = s.Catalog.Rows[id]
+				rows[i] = s.Catalog().Rows[id]
 			}
 		}
 	default:
@@ -159,7 +159,7 @@ func (l *Local) AppendAnswer(dst []byte, p *Principal, query []byte) (out []byte
 			rows[i] = row
 		}
 	}
-	if !sameRevs(km.revs, rows) {
+	if !km.sameRows(rows) {
 		return dst, false
 	}
 	nowMs := store.NowMs()

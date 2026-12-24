@@ -93,6 +93,9 @@ type NodeReport struct {
 	Stored     *bool       `json:"stored,omitempty"`
 	Assumed    []string    `json:"assumed,omitempty"`
 	Rejected   []Rejection `json:"rejected,omitempty"`
+	// Checks lists the validation stages a result found by similarity
+	// passed before it was reused, in order.
+	Checks []string `json:"checks,omitempty"`
 }
 
 // Response is the body of a successful ask or plan.
@@ -375,7 +378,7 @@ func (r *run) plan(ctx context.Context) (*compiled, int, *Error) {
 		sc.mu.RLock()
 		c := sc.plans[req.Query]
 		sc.mu.RUnlock()
-		if c != nil {
+		if c != nil && c.cat == s.cat.Load() {
 			return c, 0, nil
 		}
 	}
@@ -391,7 +394,8 @@ func (r *run) plan(ctx context.Context) (*compiled, int, *Error) {
 			}
 		}
 	}
-	parser := planner.Parser{Lex: s.Lex, Limits: graph.Limits{MaxNodes: r.cfg.Planner.MaxNodes, MaxDepth: r.cfg.Planner.MaxDepth}}
+	cat := s.cat.Load()
+	parser := planner.Parser{Lex: cat.lex, Limits: graph.Limits{MaxNodes: r.cfg.Planner.MaxNodes, MaxDepth: r.cfg.Planner.MaxDepth}}
 	res, err := parser.Parse(req.Query, conv)
 	calls := 0
 	switch {
@@ -411,6 +415,7 @@ func (r *run) plan(ctx context.Context) (*compiled, int, *Error) {
 			Missing: res.Clarify.Missing, Question: res.Clarify.Question, Hint: res.Clarify.Code}
 	}
 	c := s.compile(res.Plan, res.State, req.ContextRef)
+	c.cat = cat
 	if memo && !res.FollowUp {
 		sum := sha256.Sum256([]byte(canon.Fold(req.Query)))
 		c.shared, c.queryHash = true, hex.EncodeToString(sum[:8])
@@ -500,7 +505,7 @@ func (r *run) sourceRefs(cn *cnode) []store.SourceRef {
 	for k, si := range cn.src {
 		refs[k].ID = r.c.sourceIDs[si]
 		if row := r.rows[si]; row != nil {
-			refs[k].Rev = row.Rev
+			refs[k].Rev, refs[k].Digest = row.Rev, row.Digest()
 		}
 	}
 	return refs
@@ -513,7 +518,7 @@ func (r *run) keyFor(ctx context.Context, i int, depDigests []string) string {
 		if !r.modelOK {
 			return "" // not cacheable while the model build is unknown
 		}
-		model, prompt = r.modelRev, r.cfg.Inference.PromptRevision
+		model, prompt = r.modelRev, r.s.promptIdentity(r.cfg)
 	}
 	var kctx any
 	if r.req.ContextRef != "" && cn.op.Name == "llm_answer" {
@@ -534,11 +539,11 @@ func (r *run) binding(ctx context.Context, i int) string {
 	}
 	model, prompt := "", ""
 	if r.s.modelBound(cn.op) {
-		model, prompt = r.modelRev, r.cfg.Inference.PromptRevision
+		model, prompt = r.modelRev, r.s.promptIdentity(r.cfg)
 	}
 	srcs := make([]any, 0, len(cn.src))
 	for _, ref := range r.sourceRefs(cn) {
-		srcs = append(srcs, []any{ref.ID, ref.Rev})
+		srcs = append(srcs, []any{ref.ID, ref.Rev, ref.Digest})
 	}
 	return bindingOf(cn.op.Name, cn.op.Version, args, srcs, model, prompt, canon.Fold(r.req.ContextRef), r.s.embedIdentity(r.cfg))
 }
@@ -645,18 +650,18 @@ func (r *run) execute(ctx context.Context) *Error {
 	model, prompt := "", ""
 	r.modelRev, r.modelOK = s.modelRevision(ctx)
 	if s.Engine != nil {
-		model, prompt = r.modelRev, r.cfg.Inference.PromptRevision
+		model, prompt = r.modelRev, r.s.promptIdentity(r.cfg)
 		if !r.modelOK {
 			model = "?" // never equal to an identified build
 			r.addNote("the model build could not be identified; results that depend on the model were neither reused nor stored")
 		}
 	}
 	km := c.keys.Load()
-	if km == nil || km.model != model || km.prompt != prompt || !sameRevs(km.revs, rows) {
-		km = &keyMemo{revs: make([]int64, len(rows)), model: model, prompt: prompt, keys: make([]string, n)}
+	if km == nil || km.model != model || km.prompt != prompt || !km.sameRows(rows) {
+		km = &keyMemo{revs: make([]int64, len(rows)), digests: make([]string, len(rows)), model: model, prompt: prompt, keys: make([]string, n)}
 		for i, row := range rows {
 			if row != nil {
-				km.revs[i] = row.Rev
+				km.revs[i], km.digests[i] = row.Rev, row.Digest()
 			}
 		}
 		for i := range c.nodes {
@@ -1007,6 +1012,11 @@ func (r *run) semantic(ctx context.Context, misses []int) []int {
 			continue
 		}
 		want := verify.Extract(rewritten[k])
+		checks := []string{stageSimilarity}
+		if cfg.Semantic.RequireConditionCheck {
+			checks = append(checks, stageConditions)
+		}
+		checks = append(checks, stageContext, stageContent)
 		for _, h := range hits {
 			reject := func(reason string) {
 				r.reports[i].Rejected = append(r.reports[i].Rejected, Rejection{Reason: reason, Similarity: round3(h.Score), Entry: h.Key})
@@ -1033,7 +1043,17 @@ func (r *run) semantic(ctx context.Context, misses []int) []int {
 				reject("generation_changed")
 				continue
 			}
+			if why := r.contextMismatch(i, e); why != "" {
+				s.Index.Remove(part, h.Key) // the index pointed at an entry of another context
+				reject(why)
+				continue
+			}
+			if why := r.contentMismatch(i, e); why != "" {
+				reject(why)
+				continue
+			}
 			r.reuse(i, e, "semantic", round3(h.Score))
+			r.reports[i].Checks = checks
 			reused[i] = true
 			break
 		}
@@ -1194,7 +1214,7 @@ func (r *run) computeLeaf(ctx context.Context, i int) *Error {
 		if row := r.rows[si]; row != nil {
 			rev = row.Rev
 		}
-		cond.Sources = append(cond.Sources, store.SourceCheck{ID: id, Want: rev, Base: baseRev(s.Catalog, id)})
+		cond.Sources = append(cond.Sources, store.SourceCheck{ID: id, Want: rev, Base: baseRev(s.Catalog(), id)})
 	}
 
 	// A concurrent request may have stored this result between this
@@ -1302,7 +1322,7 @@ func (r *run) computeLeaf(ctx context.Context, i int) *Error {
 		CostNs: int64(time.Since(began)), State: store.StateReady,
 	}
 	if s.modelBound(cn.op) {
-		entry.Model, entry.Prompt = r.modelRev, cfg.Inference.PromptRevision
+		entry.Model, entry.Prompt = r.modelRev, s.promptIdentity(cfg)
 	}
 	if r.vecs != nil && r.vecs[i] != nil {
 		entry.Embedding, entry.EmbModel, entry.IndexVersion = r.vecs[i], s.embedIdentity(cfg), version.Index
@@ -1415,7 +1435,7 @@ func (r *run) aggregate(ctx context.Context, i int, useCache bool) *Error {
 		entry := &store.Entry{Key: key, Namespace: r.sc.namespace, Op: cn.op.Name, OpVersion: cn.op.Version, SchemaVersion: version.DataSchema,
 			PolicyVersion: version.Policy, Label: cn.n.Label, Args: cn.n.Args, Value: *v, ValueDigest: v.Digest(), CreatedMs: now,
 			ExpiresMs: now + r.ttl(cn.op).Milliseconds(), Epoch: r.epoch, CostNs: int64(time.Since(began)), State: store.StateReady,
-			Model: r.modelRev, Prompt: r.cfg.Inference.PromptRevision}
+			Model: r.modelRev, Prompt: r.s.promptIdentity(r.cfg)}
 		complete := true
 		for k, d := range cn.deps {
 			if r.ents[d] == nil || r.keys[d] == "" {
@@ -1446,16 +1466,20 @@ func (r *run) aggregate(ctx context.Context, i int, useCache bool) *Error {
 	return nil
 }
 
-func sameRevs(revs []int64, rows []*source.Row) bool {
-	if len(revs) != len(rows) {
+// sameRows reports whether rows are the revisions and the content the keys
+// were derived from. The content counts as well as the revision number: a
+// catalog edited in place keeps revision 1 but changes the digest.
+func (km *keyMemo) sameRows(rows []*source.Row) bool {
+	if len(km.revs) != len(rows) {
 		return false
 	}
 	for i, row := range rows {
 		var rev int64
+		var digest string
 		if row != nil {
-			rev = row.Rev
+			rev, digest = row.Rev, row.Digest()
 		}
-		if revs[i] != rev {
+		if km.revs[i] != rev || km.digests[i] != digest {
 			return false
 		}
 	}
@@ -1551,7 +1575,7 @@ func (r *run) respond() *Response {
 func (s *Service) names() compose.Names {
 	return compose.Names{
 		Reading: func(label string) string {
-			for _, n := range s.Catalog.Services {
+			for _, n := range s.Catalog().Services {
 				if n.Name == label {
 					return n.NameKo
 				}
@@ -1559,7 +1583,7 @@ func (s *Service) names() compose.Names {
 			return ""
 		},
 		Region: func(id, lang string) string {
-			if n := s.Catalog.Region(id); n != nil {
+			if n := s.Catalog().Region(id); n != nil {
 				if lang == "ko" && n.NameKo != "" {
 					return n.NameKo
 				}
