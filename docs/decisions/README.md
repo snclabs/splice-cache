@@ -25,6 +25,7 @@ Format of every record: **Context**, **Options considered**, **Decision**,
 | [0012](0012-model-engine-contract-and-prefix-reuse-evidence.md) | Model engine contract and prefix-reuse evidence | A narrow engine interface, results keyed by model and prompt revision, a per-scope isolation salt, `unknown` instead of zero, and a probe that observes reuse. Not run against a real engine. |
 | [0013](0013-resource-limits.md) | Resource limits | Limits for the process, the namespace, the tenant and the request, each refused with its own error code; tenant limits can be counted in the store and shared by all servers. |
 | [0014](0014-versioned-contracts.md) | Versioned contracts | The release version is separate from the API, configuration, data schema, plan, policy and index versions. |
+| [0015](0015-detected-changes-and-staged-reuse-checks.md) | Detected changes and staged reuse checks | Source rows carry a content digest that is part of every key; the catalog file is watched and reloaded; unchanged source writes change nothing; model results are keyed by a generation fingerprint; reuse by similarity passes similarity, condition, context and content stages. |
 
 ## What is verified and what is not
 

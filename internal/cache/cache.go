@@ -25,7 +25,7 @@ func ScopeID(secret []byte, tenant, group string, policyEpoch int, namespace str
 func EntryKey(scope, op string, opVersion int, args map[string]any, context any, sources []store.SourceRef, depDigests []string, model, prompt string) string {
 	srcs := make([]any, len(sources))
 	for i, s := range sources {
-		srcs[i] = []any{s.ID, s.Rev}
+		srcs[i] = []any{s.ID, s.Rev, s.Digest}
 	}
 	buf := make([]byte, 0, 256)
 	buf = canon.Append(buf, []any{

@@ -65,7 +65,8 @@ func (s *Service) modelPlan(ctx context.Context, r *run, lim graph.Limits) (*pla
 	if !worthDecomposing(r.req.Query) {
 		return singleStep(r.req.Query), 0, nil
 	}
-	services, regions := s.Lex.Vocabulary()
+	lex := s.Lexicon()
+	services, regions := lex.Vocabulary()
 	calls := 0
 	for attempt := 0; attempt <= r.cfg.Planner.MaxReplans; attempt++ {
 		res, e := r.generate(ctx, engine.Request{System: planningPrompt(services, regions), Question: r.req.Query, MaxTokens: 1024, JSON: true})
@@ -76,7 +77,7 @@ func (s *Service) modelPlan(ctx context.Context, r *run, lim graph.Limits) (*pla
 		if e != nil {
 			return nil, calls, e
 		}
-		plan, err := planner.ValidateModelPlan([]byte(res.Text), r.req.Query, s.Lex, lim)
+		plan, err := planner.ValidateModelPlan([]byte(res.Text), r.req.Query, lex, lim)
 		if err == nil {
 			return &planner.Result{Plan: plan}, calls, nil
 		}

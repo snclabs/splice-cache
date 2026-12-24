@@ -321,6 +321,9 @@ func run(args []string) int {
 		log.Error("credentials file rejected; the previous table stays in use", "error", err.Error())
 	})
 	go svc.Housekeep(ctx, 15*time.Second)
+	if cfg.Catalog.File != "" && cfg.Catalog.WatchIntervalS > 0 {
+		go svc.WatchCatalog(ctx, cfg.Catalog.File, time.Duration(cfg.Catalog.WatchIntervalS)*time.Second)
+	}
 	go becomeReady(ctx, srv, svc, cfg, log)
 
 	sig := make(chan os.Signal, 2)

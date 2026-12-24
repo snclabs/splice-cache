@@ -204,7 +204,8 @@ flowchart TD
    sources is refused; a plan that reads none is computed around the cache.
 2. **Leaf keys.** The key of every cacheable leaf is derived from the plan and
    the revisions just read (section 5). Keys of a memoized plan are kept per
-   set of revisions, model revision and prompt revision, so they are derived
+   set of source revisions and content digests, model revision and generation
+   fingerprint, so they are derived
    once per change, not once per request. If an engine is configured but the
    model build cannot be identified (its model listing cannot be read and no
    earlier answer is known), model-bound nodes get no key: they are not
@@ -222,11 +223,19 @@ flowchart TD
    `llm_answer`), the texts are first rewritten with the declared synonyms,
    if any, then embedded in one call,
    and the candidate index is searched inside the partition of the scope and
-   exact-match binding. A candidate is reused only if its condition signature
-   equals the request's (`semantic.require_condition_check`, on by default),
-   the entry still exists and belongs to the current generation; otherwise
-   the reason is recorded on the node. See
-   [decision 0003](decisions/0003-same-computation-vs-similar-wording.md).
+   exact-match binding. A candidate is reused only if it passes four stages,
+   listed on the node as `checks`: **similarity** (at or above
+   `semantic.min_similarity`), **conditions** (its condition signature equals
+   the request's, `semantic.require_condition_check`, on by default),
+   **context** (the stored entry, still existing and of the current
+   generation, records the same operation, schema, arguments, source
+   revisions and content digests, model build, generation fingerprint and
+   context document as the request; an index item failing this is removed
+   from the index) and **content** (the value still has its published digest
+   and passes the operation's result checks against the rows read for this
+   request). Otherwise the reason is recorded on the node. See
+   [decision 0003](decisions/0003-same-computation-vs-similar-wording.md) and
+   [decision 0015](decisions/0015-detected-changes-and-staged-reuse-checks.md).
 6. **Sampled re-verification** (only for requests selected by
    `observability.verify_sample_rate`, section 13): the deterministic results
    reused in steps 4 and 5 are computed again and compared.
@@ -294,7 +303,8 @@ Incrementing it invalidates the whole namespace in one step.
 
 | Action | Route | Effect |
 |---|---|---|
-| Write a source | `PUT /admin/v1/sources/{id}` | New revision. Keys derived from older revisions no longer match. Entries computed from the source, and entries built on those, are deleted. |
+| Write a source | `PUT /admin/v1/sources/{id}` | New revision. Keys derived from older revisions no longer match. Entries computed from the source, and entries built on those, are deleted. Content equal to the row in force (compared after decoding) is not a change: the revision and every entry are kept, and the answer says `"unchanged": true`. |
+| Edit the catalog file | (watched every `catalog.watch_interval_s`) | The file is put in force without a restart. Every row has a content digest that is part of every key, so entries computed from an edited row stop being found at once, although its revision stays 1. In namespaces where the catalog row was in force, entries computed from the old content are deleted. Changed names or aliases drop memoized plans. A file that cannot be parsed is not used; the `catalog` dependency is reported degraded until a good file returns. |
 | Invalidate one source | preview, then apply | The source gets a new revision with unchanged data; affected entries are deleted. Applied only if generation and revision are those of the preview. |
 | Invalidate the namespace | preview with `*`, then apply | Generation incremented first, then older entries deleted in batches. The applying server drops its local tier and candidate index of the scope; other servers stop using their copies because the generation no longer matches. |
 
@@ -318,9 +328,9 @@ flowchart LR
     K2["operation name and version, data schema version"] --> KH
     K3["normalized arguments"] --> KH
     K4["context document id, for llm_answer with context_ref"] --> KH
-    K5["source ids with the revisions read"] --> KH
+    K5["source ids with the revisions and content digests read"] --> KH
     K6["content digests of dependencies, for synthesize"] --> KH
-    K7["model revision and prompt revision, for model-bound operations"] --> KH
+    K7["model revision and generation fingerprint, for model-bound operations"] --> KH
   end
   SH --> K1
 ```
@@ -364,13 +374,13 @@ One stored result is a `store.Entry`. Entries are immutable once published.
 | `context` | The context document a model answer was asked with (`context_ref`), so that a rebuilt candidate index places the entry in the partition the live path uses. |
 | `value` | The structured result (`graph.Value`: kind, label, amount, currency, text, quotes, fields, items). |
 | `digest` | Content digest of the value. |
-| `sources` | Source ids with the revisions the result was computed from. |
+| `sources` | Source ids with the revisions and content digests the result was computed from. |
 | `deps` | For results built from other results: their keys and content digests. |
 | `created_ms`, `expires_ms` | Creation time and absolute expiry. Reading an entry never extends it. |
 | `epoch` | Generation of the namespace at publication. |
 | `cost_ns`, `size` | Time the computation took and stored size; inputs to eviction. |
 | `state` | `ready`. Only ready, unexpired entries are returned by the store. |
-| `model`, `prompt` | Model revision and prompt revision, for model-bound results. |
+| `model`, `prompt` | Model revision and generation fingerprint (`<prompt_revision>+<digest>` over prompts, request layouts, `max_tokens` and engine settings), for model-bound results. |
 | `emb`, `emb_model`, `index_version` | Embedding vector of `text`, the model that produced it and the index layout version, when the entry was embedded. |
 
 Lifetime: the shortest of `storage.default_ttl_s`, a per-operation limit (none
@@ -499,7 +509,7 @@ Publishing and the final re-check always use the store. See
   `api/openapi.yaml`.
 - **Engine-side isolation** - with `inference.isolate_by_scope` (default on),
   each model call carries a salt derived from the server secret, the scope id,
-  the model revision and the prompt revision, so that an engine that honours
+  the model revision and the generation fingerprint, so that an engine that honours
   it does not reuse prompt prefixes across scopes.
 
 ## 9. Kinds of reuse and how each is reported
@@ -559,7 +569,7 @@ unless all of the following hold:
    kept assembled answer and kept keys, made under the configuration object
    currently in force.
 4. If an engine is configured: the model revision is known, was confirmed less
-   than 60 seconds ago, and it and the prompt revision are the ones the keys
+   than 60 seconds ago, and it and the generation fingerprint are the ones the keys
    were derived from.
 
 **Checked on every request:**

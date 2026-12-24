@@ -9,6 +9,49 @@ are listed here.
 
 ## [Unreleased]
 
+Upgrade note: entry keys now include the content digest of every source row
+and, for model-written results, the generation fingerprint. Entries written
+by 0.1.0 are not found by this version and age out with their TTL; nothing
+has to be migrated. No contract version changes. See
+[decision 0015](docs/decisions/0015-detected-changes-and-staged-reuse-checks.md).
+
+### Added
+
+- Source rows carry a content digest, recorded with every source reference
+  of an entry and part of every entry key and index binding. A row whose
+  content changed without a new revision (an edited catalog file) no longer
+  shares keys with results of its old content, including across a restart in
+  front of a store that outlived the process.
+- The catalog file is watched (`catalog.watch_interval_s`, default 30, `0`
+  turns it off) and a changed file is put in force without a restart. Results
+  computed from edited rows are removed only in namespaces where the catalog
+  row was in force, and only if they were computed from the old content.
+  Memoized plans are dropped when names or aliases change. A file that cannot
+  be parsed leaves the catalog in force and marks the `catalog` dependency
+  degraded until a good file returns. `info` reports the catalog's
+  vocabulary digest, file digest and reload time.
+- Model-written results are keyed by a generation fingerprint,
+  `<prompt_revision>+<digest>` over prompts, request layouts, `max_tokens`
+  and engine settings, instead of the bare `prompt_revision`. `info` reports
+  it with a digest per component.
+- Reuse by similarity passes four stages (similarity, conditions, context,
+  content), listed in the node report as `checks`. The context stage compares
+  the stored entry itself with the request (operation, schema, arguments,
+  source revisions and digests, model build and fingerprint, context
+  document); the content stage checks the value's digest and re-runs the
+  operation's result checks against the rows in force. New rejection reasons:
+  `context_operation`, `context_schema`, `context_arguments`,
+  `context_sources`, `context_model`, `context_document`, `content_digest`,
+  `content_invalid`.
+- Metrics `splicecache_catalog_reloads_total{outcome}` and
+  `splicecache_source_writes_total{outcome}`; removal cause
+  `catalog_changed`.
+
+### Changed
+
+- `PUT /admin/v1/sources/{id}` with the content the source already holds
+  keeps the revision and every result, and answers `"unchanged": true`.
+
 ## [0.1.0] - 2026-12-17
 
 First version. Contract versions: HTTP API `v1`, configuration schema 1, data

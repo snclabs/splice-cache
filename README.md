@@ -222,8 +222,9 @@ nothing was computed or stored
   differences, rankings and comparisons are assembled for every request.
 - **Key.** A result is stored under a key derived from what changes its
   meaning: scope, operation and version, normalized arguments, the revision
-  of every source it read, the digests of results it was built from, and the
-  model and prompt revision for model-written results. The wording is not
+  and content digest of every source it read, the digests of results it was
+  built from, and, for model-written results, the model build and a
+  fingerprint of the prompts and generation settings. The wording is not
   part of the key, which is why "알파" in B finds what "Alpha" stored in A.
 - **Invalidation.** Every price row and document has its own revision.
   `splicecache-cli source set price/seoul/alpha --file new.json` removes only

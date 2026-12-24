@@ -35,7 +35,7 @@ func (r *run) runLeaf(ctx context.Context, i int) (*graph.Value, *Error) {
 		r.sc.countExec(cn.op.Name + "/" + cn.n.Label)
 		switch cn.op.Name {
 		case "service_cost":
-			v, e = serviceCost(cn.n, row, s.Catalog)
+			v, e = serviceCost(cn.n, row, s.Catalog())
 		case "doc_evidence":
 			v, e = r.docEvidence(ctx, cn.n, row)
 		case "llm_answer":
@@ -308,7 +308,7 @@ func (r *run) generate(ctx context.Context, req engine.Request) (*engine.Result,
 		if !ok {
 			rev = "unidentified"
 		}
-		req.Salt = engine.Salt(s.secret, r.sc.id, rev, r.cfg.Inference.PromptRevision)
+		req.Salt = engine.Salt(s.secret, r.sc.id, rev, s.promptIdentity(r.cfg))
 	}
 	tctx, cancel := context.WithTimeout(ctx, time.Duration(r.cfg.Inference.TimeoutMs)*time.Millisecond)
 	res, err := s.Engine.Generate(tctx, req)

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/snclabs/splice-cache/internal/canon"
@@ -45,8 +46,9 @@ type Row struct {
 	Rev  int64           `json:"rev"`
 	Data json.RawMessage `json:"data"`
 
-	price *Price
-	doc   *Doc
+	price  *Price
+	doc    *Doc
+	digest string
 }
 
 // NewRow builds a row and decodes its payload once.
@@ -77,7 +79,36 @@ func NewRow(id string, rev int64, data []byte) (*Row, error) {
 	default:
 		return nil, fmt.Errorf("source %s: unknown kind (expected price/... or doc/...)", id)
 	}
+	r.digest = r.contentDigest()
 	return r, nil
+}
+
+// contentDigest fingerprints what the row says, not how it was written: the
+// decoded payload is hashed, so formatting, key order and defaults that
+// decode to the same values give the same digest.
+func (r *Row) contentDigest() string {
+	switch {
+	case r.price != nil:
+		return canon.Hex([]any{"price", r.price.UnitPrice, r.price.Currency, r.price.BillingMinutes})[:32]
+	case r.doc != nil:
+		return canon.Hex([]any{"doc", r.doc.Title, r.doc.Text})[:32]
+	}
+	return ""
+}
+
+// Digest is the content fingerprint of the row. Two rows with the same
+// digest hold the same data; a row whose digest changed holds different data
+// even if its revision number did not move.
+func (r *Row) Digest() string { return r.digest }
+
+// SameContent reports whether data decodes to the same content as the row.
+// It is how a write of unchanged data is told apart from a real change.
+func (r *Row) SameContent(id string, data []byte) bool {
+	if r == nil {
+		return false
+	}
+	other, err := NewRow(id, r.Rev, data)
+	return err == nil && other.digest == r.digest
 }
 
 // Price returns the price payload, or nil for other kinds.
@@ -261,6 +292,24 @@ func find(list []Named, id string) *Named {
 		}
 	}
 	return nil
+}
+
+// ChangedRows lists the ids of rows whose content differs between two
+// catalogs: added, removed, or holding different data. The order is sorted.
+func ChangedRows(prev, next *Catalog) []string {
+	var out []string
+	for id, r := range next.Rows {
+		if old := prev.Rows[id]; old == nil || old.digest != r.digest {
+			out = append(out, id)
+		}
+	}
+	for id := range prev.Rows {
+		if next.Rows[id] == nil {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // DemoYAML returns the text of the built-in catalog, as a starting point for

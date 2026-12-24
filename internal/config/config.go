@@ -138,6 +138,9 @@ type Inference struct {
 // Catalog points at the data set of sources (price rows, documents).
 type Catalog struct {
 	File string `yaml:"file"`
+	// WatchIntervalS is how often the file is checked for changes; 0 turns
+	// the check off. A changed file is put in force without a restart.
+	WatchIntervalS int `yaml:"watch_interval_s"`
 }
 
 // Limits bounds what one caller may consume.
@@ -272,6 +275,7 @@ func Defaults(mode string) Config {
 			Engine: "none", PrefixCache: "off", IsolateByScope: true, TimeoutMs: 60000,
 			MaxTokens: 512, PromptRevision: "p1",
 		},
+		Catalog: Catalog{WatchIntervalS: 30},
 		Limits: Limits{
 			MaxConcurrent: 256, QueueLimit: 1024, TenantConcurrent: 64, TenantRatePerS: 0, TenantBurst: 0,
 			MaxQueryBytes: 8192, ConversationTTLS: 1800, PreviewTTLS: 120, Enforcement: "auto",
@@ -636,6 +640,10 @@ func (c *Config) Validate() []Problem {
 		if c.Auth.ScopeSecretFile == "" {
 			add("auth.scope_secret_file", "is required outside demo mode", "splicecache-server init --profile "+c.Mode+" --dir ./deploy")
 		}
+	}
+
+	if c.Catalog.WatchIntervalS < 0 || c.Catalog.WatchIntervalS > 86400 {
+		add("catalog.watch_interval_s", "must be between 0 (off) and 86400", "")
 	}
 
 	if c.Semantic.Enabled {

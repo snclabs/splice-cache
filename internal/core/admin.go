@@ -192,6 +192,11 @@ func (s *Service) affected(ctx context.Context, sc *scopeState, sourceID string)
 	if err != nil {
 		return nil, false, err
 	}
+	return s.withConsumers(ctx, sc, keys)
+}
+
+// withConsumers extends keys with every result built on them, transitively.
+func (s *Service) withConsumers(ctx context.Context, sc *scopeState, keys []string) ([]string, bool, error) {
 	seen := make(map[string]bool, len(keys))
 	for _, k := range keys {
 		seen[k] = true
@@ -319,7 +324,7 @@ func (s *Service) ApplyInvalidation(ctx context.Context, p *Principal, namespace
 		if err != nil {
 			return nil, errf(503, "STORE_UNAVAILABLE", true, "the result store is unreachable")
 		}
-		rev, err := s.Store.SetSource(ctx, sc.id, plan.Source, rows[0].Data, baseRev(s.Catalog, plan.Source))
+		rev, err := s.Store.SetSource(ctx, sc.id, plan.Source, rows[0].Data, baseRev(s.Catalog(), plan.Source))
 		if err != nil {
 			return nil, errf(503, "STORE_UNAVAILABLE", true, "the result store is unreachable")
 		}
@@ -393,8 +398,17 @@ func (s *Service) SetSource(ctx context.Context, p *Principal, namespace, id str
 	if _, err := source.NewRow(id, 1, data); err != nil {
 		return nil, errf(400, "BAD_SOURCE", false, "%v", err)
 	}
+	// A write of content the source already holds is not a change: it keeps
+	// the revision and every result computed from it. Synchronisation jobs
+	// can therefore push all rows periodically and only real edits
+	// invalidate anything.
+	if _, cur, err := s.rowsFor(ctx, sc, []string{id}, false); err == nil && cur[0] != nil && cur[0].SameContent(id, data) {
+		s.Metrics.SourceWrites.With(`outcome="unchanged"`).Add(1)
+		return map[string]any{"source": id, "revision": cur[0].Rev, "namespace": sc.namespace, "removed_entries": 0,
+			"unchanged": true, "digest": cur[0].Digest()}, nil
+	}
 	keys, _, _ := s.affected(ctx, sc, id)
-	rev, err := s.Store.SetSource(ctx, sc.id, id, data, baseRev(s.Catalog, id))
+	rev, err := s.Store.SetSource(ctx, sc.id, id, data, baseRev(s.Catalog(), id))
 	if err != nil {
 		s.Metrics.StoreErrors.With(`op="source"`).Add(1)
 		return nil, errf(503, "STORE_UNAVAILABLE", true, "the result store is unreachable")
@@ -402,8 +416,9 @@ func (s *Service) SetSource(ctx context.Context, p *Principal, namespace, id str
 	sc.view.Store(nil)
 	removed := s.deleteKeys(ctx, sc, keys)
 	s.Metrics.Removed.With(`cause="source_updated"`).Add(uint64(removed))
+	s.Metrics.SourceWrites.With(`outcome="changed"`).Add(1)
 	s.Audit.Record("source.update", p.ID, map[string]any{"namespace": sc.namespace, "source": id, "revision": rev})
-	return map[string]any{"source": id, "revision": rev, "namespace": sc.namespace, "removed_entries": removed}, nil
+	return map[string]any{"source": id, "revision": rev, "namespace": sc.namespace, "removed_entries": removed, "unchanged": false}, nil
 }
 
 // Source returns the current revision of a source.
@@ -630,6 +645,9 @@ func (s *Service) Info(p *Principal) map[string]any {
 		if rev := s.modelRev.Load(); rev != nil {
 			eng["model_revision"] = *rev
 		}
+		for k, v := range s.fingerprintInfo(cfg) {
+			eng[k] = v
+		}
 		switch {
 		case cfg.Inference.PrefixCache == "off":
 			kv = "disabled"
@@ -678,8 +696,7 @@ func (s *Service) Info(p *Principal) map[string]any {
 			"max_parallel": cfg.Planner.MaxParallel, "max_concurrent": cfg.Limits.MaxConcurrent, "queue_limit": cfg.Limits.QueueLimit,
 			"tenant_concurrent": cfg.Limits.TenantConcurrent, "tenant_rate_per_s": cfg.Limits.TenantRatePerS,
 		},
-		"catalog": map[string]any{"version": s.Catalog.Version, "lexicon_version": s.Lex.Version, "services": len(s.Catalog.Services),
-			"regions": len(s.Catalog.Regions), "documents": len(s.Catalog.Docs)},
+		"catalog":   s.catalogInfo(),
 		"principal": map[string]any{"role": p.Role.String(), "default_namespace": p.DefaultNamespace()},
 	}
 	if p.Role >= RoleOperator {
@@ -867,7 +884,7 @@ func entryBinding(s *Service, e *store.Entry, identity string) string {
 	}
 	srcs := make([]any, 0, len(e.Sources))
 	for _, ref := range e.Sources {
-		srcs = append(srcs, []any{ref.ID, ref.Rev})
+		srcs = append(srcs, []any{ref.ID, ref.Rev, ref.Digest})
 	}
 	return bindingOf(e.Op, e.OpVersion, args, srcs, e.Model, e.Prompt, e.Context, identity)
 }

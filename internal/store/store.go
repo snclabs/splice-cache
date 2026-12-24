@@ -17,6 +17,10 @@ import (
 type SourceRef struct {
 	ID  string `json:"id"`
 	Rev int64  `json:"rev"`
+	// Digest is the content fingerprint of the row that was read. A row
+	// edited without a new revision (a changed catalog file) has another
+	// digest, so results computed from the old content are not found.
+	Digest string `json:"digest,omitempty"`
 }
 
 // DepRef records a result another result was built from.
